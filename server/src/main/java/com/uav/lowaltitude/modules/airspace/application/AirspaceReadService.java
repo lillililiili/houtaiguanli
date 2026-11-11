@@ -39,34 +39,46 @@ public class AirspaceReadService {
     private final AirspaceConflictService conflictService;
     private final ObjectMapper objectMapper;
     private final AppClock clock;
+    private final com.uav.lowaltitude.modules.mapresource.application.MapRegionService mapRegions;
 
     public AirspaceReadService(AccessControlService accessControl, AirspaceReadRepository repository,
-            AirspaceConflictService conflictService, ObjectMapper objectMapper, AppClock clock) {
+            AirspaceConflictService conflictService, ObjectMapper objectMapper, AppClock clock,
+            com.uav.lowaltitude.modules.mapresource.application.MapRegionService mapRegions) {
         this.accessControl = accessControl;
         this.repository = repository;
         this.conflictService = conflictService;
         this.objectMapper = objectMapper;
         this.clock = clock;
+        this.mapRegions = mapRegions;
     }
 
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, isolation = org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
     public PageDto<AirspaceSummaryDto> airspaces(MultiValueMap<String, String> parameters) {
         // 动作权限必须先判定，避免用错误参数或是否存在的对象泄露空域访问能力。
         AccessDecision access = accessControl.require(PermissionCode.AIRSPACE_READ);
         RequestValues values = new RequestValues(parameters);
         Pagination page = values.pagination();
+        String mapId=values.optional("map_package_id",36),mapRevision=values.optional("map_revision",32),mapDistrict=values.optional("map_district_code",6);
+        if(mapId==null && (mapRevision!=null || mapDistrict!=null))
+            throw new ApiException(HttpStatus.BAD_REQUEST,"INVALID_REQUEST","地图范围参数须包含地图包及修订号");
+        var mapFilter=mapId==null?null:mapRegions.filter(mapId,mapRevision,mapDistrict);
+        OffsetDateTime requestedAt=values.optionalInstant("valid_at");
         AirspaceQuery query = new AirspaceQuery(
                 values.optional("kind_code", 32), values.optional("source_mode", 8),
                 values.optional("owner_org_id", 36), values.optional("district_id", 36),
-                values.optionalInstant("valid_at"), values.optional("keyword", 128));
+                requestedAt, values.optional("keyword", 128),mapFilter);
         // include=current_version：地图页一次取回每片空域的当前版本（与详情接口同一口径），不再逐片请求详情。
         boolean withVersion = values.include();
-        OffsetDateTime at = query.validAt() != null ? query.validAt() : clock.now().atOffset(ZoneOffset.UTC);
+        OffsetDateTime at = query.validAt() != null ? query.validAt()
+                : mapFilter != null ? mapFilter.at() : clock.now().atOffset(ZoneOffset.UTC);
         long total = repository.countAirspaces(query, access);
         List<AirspaceSummaryDto> items = repository.listAirspaces(query, access, page.offset(), page.size()).stream()
                 .map(row -> withVersion ? summary(row, currentVersion(row, at, access)) : summary(row))
                 .toList();
-        return new PageDto<>(items, page.page(), page.size(), total);
+        OffsetDateTime nextChange = mapFilter != null && requestedAt == null
+                ? repository.nextMapChange(query, access) : null;
+        return new PageDto<>(items, page.page(), page.size(), total,
+                nextChange == null ? null : nextChange.toInstant().toEpochMilli());
     }
 
     @Transactional(readOnly = true)
@@ -195,7 +207,8 @@ public class AirspaceReadService {
 
     private static final class RequestValues {
         private static final Set<String> ALLOWED = Set.of(
-                "page", "size", "kind_code", "source_mode", "owner_org_id", "district_id", "valid_at", "keyword", "include");
+                "page", "size", "kind_code", "source_mode", "owner_org_id", "district_id", "valid_at", "keyword", "include",
+                "map_package_id", "map_revision", "map_district_code");
         private final MultiValueMap<String, String> parameters;
 
         private RequestValues(MultiValueMap<String, String> parameters) {

@@ -2,6 +2,9 @@ import { mutation, newIdempotencyKey, request } from '@/services/apiClient.js';
 
 export const mapApi = {
   catalog: () => request({ url: '/v1/map-packages' }),
+  regions: packageId => request({ url: `/v1/map-packages/${packageId}/regions` }),
+  previewRegions: (packageId, data) => request({ method: 'post', url: `/v1/map-packages/${packageId}/regions/preview`, data }),
+  saveRegions: (packageId, data) => mutation('put', `/v1/map-packages/${packageId}/regions`, data),
   upload: ({ file, cityCode, cityName, reason }, onProgress) => {
     const form = new FormData();
     form.append('file', file);

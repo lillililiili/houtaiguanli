@@ -58,6 +58,14 @@ describe('账号数据范围', { timeout: 30_000 }, () => {
     expect(rows[2]).toContain('指定单位和区域')
   })
 
+  it('系统自动规则不按普通单位人员收紧范围', async () => {
+    systemApi.users.mockResolvedValue({ items: [row({ role_code: 'ROLE-AUTOMATION', data_scope: 'ALL' })], total: 1 })
+    await mount()
+    buttons('修改')[0].click(); await settle()
+    expect(radio('全部单位').classList.contains('is-checked')).toBe(true)
+    expect(dialog().textContent).toContain('不作为单位人员使用')
+  })
+
   it('前台用户改为后台用户后无需选角色，并发送类型与全部单位范围', async () => {
     await mount()
     buttons('修改')[0].click(); await settle()
@@ -89,32 +97,29 @@ describe('账号数据范围', { timeout: 30_000 }, () => {
     expect(dialog().textContent).toContain('只能看到所属单位的数据')
   })
 
-  it('改成本单位及下级单位：提示需重新登录，并只发送改动的范围', async () => {
+  it('普通人员只能选择本单位，不能选择全部或下级单位', async () => {
     await mount()
     buttons('修改')[0].click(); await settle()
-    expect(dialog().textContent).not.toContain('需要重新登录')
-    radio('本单位及下级单位').querySelector('input').click(); await settle()
-    expect(dialog().textContent).toContain('保存后该用户需要重新登录')
-    buttons('保存并立即生效')[0].click(); await settle()
-    expect(systemApi.updateUser).toHaveBeenCalledWith('u-1', expect.objectContaining({ data_scope: 'OWN_ORG_TREE', org_id: 'org-a', expected_version: 4 }))
-    expect(ElMessage.success).toHaveBeenCalledWith('用户资料已保存，该用户需要重新登录后按新的数据范围查看。')
+    expect(radio('本单位').querySelector('input').disabled).toBe(true)
+    expect(radio('全部单位')).toBeUndefined()
+    expect(radio('本单位及下级单位')).toBeUndefined()
+    expect(dialog().textContent).toContain('不包含下级或其他单位')
   })
 
-  it('早期账号不动范围时原样保留，不发送 data_scope', async () => {
+  it('旧账号编辑时收紧为本单位并提示重新登录', async () => {
     await mount()
     buttons('修改')[2].click(); await settle()
-    expect(dialog().textContent).toContain('早期审批设置')
-    expect(radio('全部单位').closest('.el-radio-group').querySelector('.el-radio.is-checked')).toBeNull()
+    expect(radio('本单位').classList.contains('is-checked')).toBe(true)
+    expect(dialog().textContent).toContain('保存后该用户需要重新登录')
     buttons('保存并立即生效')[0].click(); await settle()
-    expect(systemApi.updateUser).toHaveBeenCalledWith('u-3', expect.not.objectContaining({ data_scope: expect.anything() }))
-    expect(ElMessage.success).toHaveBeenCalledWith('用户资料已保存。')
+    expect(systemApi.updateUser).toHaveBeenCalledWith('u-3', expect.objectContaining({ data_scope: 'OWN_ORG' }))
   })
 
   it('超级管理员固定全部单位，不能改', async () => {
     await mount()
     buttons('修改')[3].click(); await settle()
     expect(radio('全部单位').classList.contains('is-checked')).toBe(true)
-    expect(radio('本单位').classList.contains('is-disabled')).toBe(true)
+    expect(radio('本单位')).toBeUndefined()
     expect(dialog().textContent).toContain('超级管理员固定能看到全部单位的数据')
   })
 
@@ -129,9 +134,9 @@ describe('账号数据范围', { timeout: 30_000 }, () => {
     const vm = await mount()
     buttons('修改')[0].click(); await settle()
     expect(radio('本单位').classList.contains('is-checked')).toBe(true)
-    expect(radio('全部单位').querySelector('input').disabled).toBe(true)
-    expect(radio('本单位及下级单位').querySelector('input').disabled).toBe(true)
-    expect(dialog().textContent).toContain('固定查看本单位数据')
+    expect(radio('全部单位')).toBeUndefined()
+    expect(radio('本单位及下级单位')).toBeUndefined()
+    expect(dialog().textContent).toContain('不包含下级或其他单位')
     expect(vm.$.setupState.activeRoles.map(item => item.role_code)).toEqual(['LOCAL-A'])
     expect(vm.$.setupState.roleLabel({ name: '值班员', owner_org_id: 'org-a' })).toBe('值班员（甲单位）')
     expect(vm.$.setupState.roleLabel({ name: '值班员', owner_org_id: 'org-a1' })).toBe('值班员（甲单位下属队）')

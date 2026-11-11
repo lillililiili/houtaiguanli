@@ -51,6 +51,7 @@ public class DeviceBusinessScopeRepository {
                 JOIN app_org o ON o.org_id = s.owner_org_id AND o.enabled = TRUE
                 JOIN app_district dd ON dd.district_id = s.district_id AND dd.enabled = TRUE
                 WHERE d.deleted_at IS NULL""");
+        sql.append(DeviceOwnershipSql.forActor("d.device_id",access.userId(),params));
         if (access.scopeMode() == ScopeMode.ASSIGNED) {
             // 同一条授权记录必须同时命中组织和区域；分成两个 IN 会把 (org-a,district-b) 这类交叉元组放进来。
             sql.append(" AND EXISTS (SELECT 1 FROM app_user_data_scope us")

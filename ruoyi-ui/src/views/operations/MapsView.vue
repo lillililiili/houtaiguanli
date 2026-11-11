@@ -8,12 +8,14 @@ import MetricCards from '@/components/MetricCards.vue';
 import { mapApi } from '@/api/maps.js';
 import { useAuthStore } from '@/stores/auth.js';
 import { confirmDeletion } from '@/utils/deleteConfirmation.js';
+import MapRegionsDialog from './MapRegionsDialog.vue';
 
 const auth = useAuthStore();
 const catalog = ref({ items: [], runtime: {} });
 const loading = ref(false);
 const error = ref('');
 const uploadOpen = ref(false);
+const regionsOpen = ref(false), regionsPackage = ref(null), regionSummaries = ref({});
 const uploading = ref(false);
 const uploadPercent = ref(0);
 const uploadFiles = ref([]);
@@ -53,10 +55,19 @@ function status(row) {
 async function load() {
   loading.value = true;
   error.value = '';
-  try { catalog.value = await mapApi.catalog(); }
+  try { catalog.value = await mapApi.catalog(); await loadRegions(); }
   catch (e) { error.value = e.message || '地图配置加载失败。'; }
   finally { loading.value = false; }
 }
+
+async function loadRegions() {
+  const results = await Promise.all(packages.value.map(async row => {
+    try { return [row.package_id, await mapApi.regions(row.package_id)]; }
+    catch { return [row.package_id, { state: 'ERROR' }]; }
+  }));
+  regionSummaries.value = Object.fromEntries(results);
+}
+function configureRegions(row) { regionsPackage.value = row; regionsOpen.value = true; }
 
 function chooseFile(uploadFile) {
   const raw = uploadFile.raw;
@@ -179,14 +190,16 @@ onMounted(load);
         <el-table-column label="状态" width="96"><template #default="{ row }"><el-tag :type="status(row)[0]" effect="light">{{ status(row)[1] }}</el-tag></template></el-table-column>
         <el-table-column label="城市 / 地图" min-width="200"><template #default="{ row }"><div class="map-name"><b>{{ row.city_name }}</b><span>{{ row.package_name }}</span></div></template></el-table-column>
         <el-table-column prop="data_version" label="数据版本" min-width="110" />
+        <el-table-column label="区县资料" min-width="145"><template #default="{ row }"><span v-if="regionSummaries[row.package_id]?.state === 'READY'">{{ regionSummaries[row.package_id].district_count }} 个区县</span><span v-else class="muted">{{ regionSummaries[row.package_id]?.state === 'ERROR' ? '读取失败' : '未配置' }}</span><small v-if="regionSummaries[row.package_id]?.state === 'READY'" class="cell-note">地图覆盖 {{ regionSummaries[row.package_id].covered_count }} 个</small></template></el-table-column>
         <el-table-column label="缩放" width="100"><template #default="{ row }"><span class="mono">Z{{ row.min_zoom }}–Z{{ row.max_zoom }}</span></template></el-table-column>
         <el-table-column label="文件" min-width="130"><template #default="{ row }"><span>{{ bytes(row.size_bytes) }}</span><small class="cell-note">{{ row.file_count }} 个文件</small></template></el-table-column>
         <el-table-column label="SHA-256" min-width="155"><template #default="{ row }"><el-tooltip :content="row.archive_sha256"><span class="mono hash">{{ shortHash(row.archive_sha256) }}</span></el-tooltip></template></el-table-column>
         <el-table-column label="上传信息" min-width="170"><template #default="{ row }"><span>{{ row.uploaded_by_name }}</span><small class="cell-note">{{ dateTime(row.uploaded_at) }}</small></template></el-table-column>
-        <el-table-column label="操作" width="172" fixed="right"><template #default="{ row }"><div class="inline-actions"><el-button v-if="canActivate && row.status !== 'ACTIVE'" link type="primary" @click="activate(row)">启用</el-button><el-button v-if="canDelete && row.status !== 'ACTIVE' && row.package_id !== runtime.previous_package_id" link type="danger" :icon="Delete" @click="remove(row)">删除</el-button><span v-if="row.status === 'ACTIVE'" class="active-note">全局生效中</span><span v-else-if="row.package_id === runtime.previous_package_id" class="muted">回滚保留</span></div></template></el-table-column>
+        <el-table-column label="操作" width="245" fixed="right"><template #default="{ row }"><div class="inline-actions"><el-button v-if="canUpload" link type="primary" @click="configureRegions(row)">配置区县</el-button><el-button v-if="canActivate && row.status !== 'ACTIVE'" link type="primary" @click="activate(row)">启用</el-button><el-button v-if="canDelete && row.status !== 'ACTIVE' && row.package_id !== runtime.previous_package_id" link type="danger" :icon="Delete" @click="remove(row)">删除</el-button><span v-if="row.status === 'ACTIVE'" class="active-note">全局生效中</span><span v-else-if="row.package_id === runtime.previous_package_id" class="muted">回滚保留</span></div></template></el-table-column>
       </el-table></div>
     </el-card>
 
+    <MapRegionsDialog v-model="regionsOpen" :map-package="regionsPackage" @saved="load" />
     <el-dialog v-model="uploadOpen" title="上传离线地图包" width="620px" :show-close="!uploading" :close-on-click-modal="!uploading" :close-on-press-escape="!uploading" @closed="resetUpload">
       <el-alert type="info" :closable="false" show-icon title="上传后先做完整校验，不会立即切换前台地图。" />
       <el-form label-position="top" class="upload-form">

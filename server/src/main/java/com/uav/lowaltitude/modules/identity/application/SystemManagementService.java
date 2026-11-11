@@ -204,6 +204,12 @@ public class SystemManagementService {
         } else if (!nextType.equals(currentType.name()) && request.dataScope() == null) {
             nextScope = DEFAULT_DATA_SCOPE;
         }
+        // Legacy ALL/TREE/CUSTOM must never survive a normal front-account edit.
+        // NONE remains deny-all until the platform explicitly opens OWN_ORG.
+        if ("FRONTEND".equals(nextType) && !"ROLE-AUTOMATION".equals(roleCode)
+                && request.dataScope() == null && nextScope != DataScope.NONE) {
+            nextScope = DataScope.OWN_ORG;
+        }
         boolean scopeChanged = nextScope != currentScope;
         if (scopeChanged && "ROLE-ADMIN".equals(current.getRoleCode())) {
             throw bad("SUPER_ADMIN_PROTECTED", "超级管理员的数据范围固定为全部单位");
@@ -937,6 +943,9 @@ public class SystemManagementService {
         if (com.uav.lowaltitude.modules.identity.domain.UserType.forRole(roleCode)
                 == com.uav.lowaltitude.modules.identity.domain.UserType.BACKEND
                 || com.uav.lowaltitude.modules.automationrule.application.AutomationPrincipal.ROLE.equals(roleCode)) return;
+        if (scope != DataScope.OWN_ORG && scope != DataScope.NONE) {
+            throw bad("UNIT_MEMBER_SCOPE_FIXED", "单位人员的数据范围固定为本单位，不包含下级或其他单位");
+        }
         if (mapper.countOrganizationDelegation(orgId) > 0
                 && (!orgId.equals(role.getOwnerOrgId()) || scope != DataScope.OWN_ORG)) {
             throw bad("UNIT_MEMBER_SCOPE_FIXED", "已纳管单位的前台人员必须使用本单位角色，数据范围固定为本单位");

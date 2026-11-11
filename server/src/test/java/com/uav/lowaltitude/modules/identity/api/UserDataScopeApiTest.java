@@ -74,10 +74,68 @@ class UserDataScopeApiTest {
         grant(role, "evidence:read", "READ");
         grant(role, "evidence:download", "READ");
         grant(role, "statistics", "READ");
+        grant(role, "target:read", "READ");
+        grant(role, "flight:read", "READ");
+        grant(role, "route:read", "READ");
         source = "ds-src-" + suffix;
         jdbc.update("insert into integration_source (source_id,source_code,name,enabled,source_mode,created_at,updated_at,version) values (?,?,?,true,'mock',current_timestamp,current_timestamp,0)",
                 source, "DS-SRC-" + suffix, "范围来源");
         sqlSession.clearCache();
+    }
+
+    @Test
+    void systemRulePrincipalKeepsItsIndependentScopeOnProfileUpdate() throws Exception {
+        String id = "automation-rule-runner";
+        JsonNode system = data(mvc.perform(get("/api/v1/users/"+id).header("Authorization",bearer(admin)))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+        JsonNode updated = updateUser(system, orgA, null);
+        assertThat(updated.path("data_scope").asText()).isEqualTo("ALL");
+        assertThat(updated.path("role_code").asText()).isEqualTo("ROLE-AUTOMATION");
+    }
+
+    @Test
+    void targetsPlansAndRoutesExcludeBothForeignAndChildUnits() throws Exception {
+        String child = "ds-child-" + suffix;
+        org(child, orgA, "下级单位");
+        JsonNode user = createUser(orgA, null);
+        String token = session(user);
+        for (String owner : List.of(orgA, orgB, child)) {
+            String id = UUID.randomUUID().toString();
+            Timestamp at = Timestamp.from(Instant.now());
+            jdbc.update("insert into target(target_id,target_no,object_type_code,source_mode,owner_org_id,district_id,first_seen_at,last_seen_at,created_at,updated_at,version) values(?,?,'UAV','live',?,?,?,?,?,?,0)",
+                    id, "T-"+id, owner,district,at,at,at,at);
+            jdbc.update("insert into route(route_id,route_no,name,enabled,source_mode,owner_org_id,district_id,created_at,updated_at,version) values(?,?,?,true,'live',?,?,?,?,0)",
+                    id,"R-"+id,"单位航线",owner,district,at,at);
+            jdbc.update("insert into route_version(route_version_id,route_id,version_no,centerline,corridor_width_m,min_altitude_m,max_altitude_m,altitude_datum,valid_from,created_at) values(?,?,1,CAST(? AS GEOMETRY),100,10,300,'AMSL',?,?)",
+                    id,id,"SRID=4326;LINESTRING (118.50 37.40,118.51 37.41)",at,at);
+            jdbc.update("insert into flight_plan(plan_id,plan_no,status_code,source_mode,start_at,end_at,route_version_id,owner_org_id,district_id,created_at,updated_at,version) values(?,?,'APPROVED','live',?,?,?,?,?,?,?,0)",
+                    id,"P-"+id,at,new Timestamp(at.getTime()+3600000),id,owner,district,at,at);
+            sqlSession.clearCache();
+            for (String endpoint : List.of("targets","flight-plans","routes")) {
+                mvc.perform(get("/api/v1/"+endpoint+"/"+id).header("Authorization",bearer(token)))
+                        .andExpect(owner.equals(orgA) ? status().isOk() : status().isNotFound());
+                mvc.perform(get("/api/v1/"+endpoint).param("size","100").header("Authorization",bearer(token)))
+                        .andExpect(status().isOk())
+                        .andExpect(jsonPath("$.data.items[?(@.owner_org_id != '"+orgA+"')]").doesNotExist());
+            }
+        }
+    }
+
+    @Test
+    void frontAccountCannotBeGrantedAllOrChildUnits() throws Exception {
+        JsonNode user = createUser(orgA, null);
+        for (String scope : List.of("ALL", "OWN_ORG_TREE")) {
+            mvc.perform(post("/api/v1/users").header("Authorization", bearer(admin))
+                    .header("Idempotency-Key", UUID.randomUUID().toString()).contentType(MediaType.APPLICATION_JSON)
+                    .content(createBody(orgA, scope).toString()))
+                    .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error.code").value("UNIT_MEMBER_SCOPE_FIXED"));
+            mvc.perform(patch("/api/v1/users/" + user.path("user_id").asText()).header("Authorization", bearer(admin))
+                    .header("Idempotency-Key", UUID.randomUUID().toString()).contentType(MediaType.APPLICATION_JSON)
+                    .content(json.createObjectNode().put("name", "范围账号").put("org_id", orgA)
+                            .put("expected_version", user.path("version").asInt()).put("data_scope", scope).toString()))
+                    .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error.code").value("UNIT_MEMBER_SCOPE_FIXED"));
+        }
+        assertThat(tupleOrgs(user)).containsOnly(orgA);
     }
 
     @Test
@@ -129,56 +187,69 @@ class UserDataScopeApiTest {
         mvc.perform(get("/api/v1/stats/operations/export.csv").param("owner_org_id", orgB).header("Authorization", bearer(token)))
                 .andExpect(status().isBadRequest());
 
-        // 管理员换到“全部单位”：派生元组清掉，旧会话失效，重新登录后能看到乙单位。
-        user = updateUser(user, orgA, "ALL");
-        assertThat(user.path("data_scope").asText()).isEqualTo("ALL");
-        assertThat(jdbc.queryForObject("select count(*) from app_user_data_scope where user_id=?", Integer.class,
-                user.path("user_id").asText())).isZero();
-        mvc.perform(get("/api/v1/alarms").header("Authorization", bearer(token))).andExpect(status().isUnauthorized());
-        token = session(user);
-        mvc.perform(get("/api/v1/alarms/" + alarmB).header("Authorization", bearer(token))).andExpect(status().isOk());
-        assertThat(jdbc.queryForObject("select count(*) from audit_log where action='user_data_scope_changed' and object_id=? and detail like ?",
-                Integer.class, user.path("user_id").asText(), "%\"to\":\"ALL\"%")).isEqualTo(1);
     }
 
     @Test
-    void ownUnitTreeFollowsSubUnitsDistrictsAndReparenting() throws Exception {
-        JsonNode user = createUser(orgA, "OWN_ORG_TREE");
-        assertThat(user.path("data_scope").asText()).isEqualTo("OWN_ORG_TREE");
-        String child = data(mvc.perform(post("/api/v1/organizations").header("Authorization", bearer(admin))
-                        .header("Idempotency-Key", "ds-child-" + suffix).contentType(MediaType.APPLICATION_JSON)
-                        .content(json.createObjectNode().put("name", "甲单位下级-" + suffix).put("parent_id", orgA).toString()))
-                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).path("org_id").asText();
-        // 新建的下级单位当场并入“本单位及下级单位”。
-        assertThat(tupleOrgs(user)).containsOnly(orgA, child);
-        String childAlarm = alarm(child);
-        String token = session(user);
-        mvc.perform(get("/api/v1/alarms/" + childAlarm).header("Authorization", bearer(token))).andExpect(status().isOk());
-
-        // 新建区域同样纳入，不需要管理员再去补授权。
-        String newDistrict = data(mvc.perform(post("/api/v1/districts").header("Authorization", bearer(admin))
-                        .header("Idempotency-Key", "ds-district-" + suffix).contentType(MediaType.APPLICATION_JSON)
-                        .content(json.createObjectNode().put("district_code", "DS-NEW-" + suffix).put("name", "新区域-" + suffix).toString()))
-                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).path("district_id").asText();
-        assertThat(jdbc.queryForObject("select count(*) from app_user_data_scope where user_id=? and district_id=? and org_id in (?,?)",
-                Integer.class, user.path("user_id").asText(), newDistrict, orgA, child)).isEqualTo(2);
-
-        // 下级单位改挂到乙单位下：同一事务里收回，按 ID 也打不开。
-        int childVersion = jdbc.queryForObject("select version from app_org where org_id=?", Integer.class, child);
-        mvc.perform(patch("/api/v1/organizations/" + child).header("Authorization", bearer(admin))
-                        .header("Idempotency-Key", "ds-move-" + suffix).contentType(MediaType.APPLICATION_JSON)
-                        .content(json.createObjectNode().put("name", "甲单位下级-" + suffix).put("parent_id", orgB)
-                                .put("expected_version", childVersion).toString()))
-                .andExpect(status().isOk());
+    void ownUnitNeverIncludesChildrenAndFollowsAccountTransfer() throws Exception {
+        String child = "ds-child-" + suffix;
+        org(child, orgA, "下级单位-" + suffix);
+        JsonNode user = createUser(orgA, "OWN_ORG");
+        dataScopes.refreshAll();
         assertThat(tupleOrgs(user)).containsOnly(orgA);
-        sqlSession.clearCache();
+        String childAlarm = alarm(child), alarmA = alarm(orgA), alarmB = alarm(orgB);
+        String token = session(user);
+        mvc.perform(get("/api/v1/alarms/" + alarmA).header("Authorization", bearer(token))).andExpect(status().isOk());
         mvc.perform(get("/api/v1/alarms/" + childAlarm).header("Authorization", bearer(token))).andExpect(status().isNotFound());
-
-        // 账号调到乙单位：范围跟着单位走，并按权限变更让旧会话失效。
         user = updateUser(user, orgB, null);
-        assertThat(user.path("data_scope").asText()).isEqualTo("OWN_ORG_TREE");
-        assertThat(tupleOrgs(user)).containsOnly(orgB, child);
+        assertThat(tupleOrgs(user)).containsOnly(orgB);
         mvc.perform(get("/api/v1/alarms").header("Authorization", bearer(token))).andExpect(status().isUnauthorized());
+        token = session(user);
+        mvc.perform(get("/api/v1/alarms/" + alarmB).header("Authorization", bearer(token))).andExpect(status().isOk());
+        mvc.perform(get("/api/v1/alarms/" + alarmA).header("Authorization", bearer(token))).andExpect(status().isNotFound());
+        mvc.perform(get("/api/v1/alarms/" + childAlarm).header("Authorization", bearer(token))).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void migrationNarrowsLegacyScopesExpiresSessionsAndPreservesRolesAndHistory() throws Exception {
+        String child = "ds-child-" + suffix;
+        org(child, orgA, "下级单位");
+        String otherAlarm = alarm(orgB), childAlarm = alarm(child), ownAlarm = alarm(orgA);
+        var users = new ArrayList<JsonNode>();
+        var sessions = new ArrayList<String>();
+        for (String old : List.of("ALL", "OWN_ORG_TREE", "CUSTOM", "OWN_ORG")) {
+            JsonNode u = createUser(orgA, null); users.add(u);
+            String id = u.path("user_id").asText();
+            jdbc.update("update app_user set scope_mode=?,scope_org_rule=? where user_id=?",
+                    old.equals("ALL") ? "ALL" : "ASSIGNED",
+                    old.equals("OWN_ORG_TREE") || old.equals("OWN_ORG") ? old : null, id);
+            jdbc.update("insert into app_user_data_scope(user_id,org_id,district_id) values(?,?,?)", id, orgB, district);
+            sessions.add(session(u));
+        }
+        var denied = createUser(orgA, null);
+        jdbc.update("delete from app_user_data_scope where user_id=?", denied.path("user_id").asText());
+        jdbc.update("update app_user set scope_mode='NONE',scope_org_rule=NULL where user_id=?", denied.path("user_id").asText());
+        jdbc.execute((org.springframework.jdbc.core.ConnectionCallback<Void>) connection -> {
+            var context = org.mockito.Mockito.mock(org.flywaydb.core.api.migration.Context.class);
+            org.mockito.Mockito.when(context.getConnection()).thenReturn(connection);
+            try { new db.migration.V202611020001__frontend_own_organization_scope().migrate(context); }
+            catch (Exception ex) { throw new java.sql.SQLException(ex); }
+            return null;
+        });
+        sqlSession.clearCache();
+        for (int i=0; i<users.size(); i++) {
+            var u=users.get(i); String id=u.path("user_id").asText();
+            assertThat(tupleOrgs(u)).containsOnly(orgA);
+            assertThat(jdbc.queryForObject("select role_code from app_user where user_id=?",String.class,id)).isEqualTo(role);
+            assertThat(jdbc.queryForObject("select scope_org_rule from app_user where user_id=?",String.class,id)).isEqualTo("OWN_ORG");
+            mvc.perform(get("/api/v1/alarms").header("Authorization",bearer(sessions.get(i)))).andExpect(status().isUnauthorized());
+            String token=session(u);
+            mvc.perform(get("/api/v1/alarms/"+ownAlarm).header("Authorization",bearer(token))).andExpect(status().isOk());
+            mvc.perform(get("/api/v1/alarms/"+otherAlarm).header("Authorization",bearer(token))).andExpect(status().isNotFound());
+            mvc.perform(get("/api/v1/alarms/"+childAlarm).header("Authorization",bearer(token))).andExpect(status().isNotFound());
+            assertThat(jdbc.queryForObject("select count(*) from audit_log where action='frontend_own_org_policy_changed' and object_id=?",Integer.class,id)).isEqualTo(1);
+        }
+        assertThat(jdbc.queryForObject("select scope_mode from app_user where user_id=?",String.class,denied.path("user_id").asText())).isEqualTo("NONE");
+        mvc.perform(get("/api/v1/alarms/"+otherAlarm).header("Authorization",bearer(admin))).andExpect(status().isOk());
     }
 
     @Test

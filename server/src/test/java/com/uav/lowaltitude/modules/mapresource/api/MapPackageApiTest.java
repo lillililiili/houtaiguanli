@@ -69,6 +69,9 @@ class MapPackageApiTest {
         JsonNode dongying = upload(token, "dongying.zip", packageZip("东营底图", "20260913", 118, 37, 119, 38),
                 "370500", "东营市");
         assertThat(dongying.path("status").asText()).isEqualTo("VALIDATED");
+        mvc.perform(get("/api/v1/map-packages/{id}/regions",dongying.path("package_id").asText())
+                        .header("Authorization",bearer(token)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.state").value("MISSING"));
 
         JsonNode first = data(mvc.perform(post("/api/v1/map-packages/{id}/activate", dongying.path("package_id").asText())
                         .header("Authorization", bearer(token)).header("Idempotency-Key", key())
@@ -77,6 +80,10 @@ class MapPackageApiTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.runtime.business_overlays_visible").value(true)));
         assertThat(first.path("runtime").path("version").asInt()).isEqualTo(1);
+        mvc.perform(get("/api/v1/airspaces/map-context").param("package_id",dongying.path("package_id").asText())
+                        .param("revision",first.path("runtime").path("revision").asText()).header("Authorization",bearer(token)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.state").value("MISSING"))
+                .andExpect(jsonPath("$.data.business_available").value(true));
 
         JsonNode qingdao = upload(token, "qingdao.zip", packageZip("青岛底图", "20260914", 120, 35, 121, 37),
                 "370200", "青岛市");
@@ -88,6 +95,12 @@ class MapPackageApiTest {
                 .andExpect(jsonPath("$.data.runtime.business_overlays_visible").value(false)));
         assertThat(second.path("runtime").path("previous_package_id").asText())
                 .isEqualTo(dongying.path("package_id").asText());
+        mvc.perform(get("/api/v1/airspaces/map-context").param("package_id",dongying.path("package_id").asText())
+                        .param("revision",first.path("runtime").path("revision").asText()).header("Authorization",bearer(token)))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.error.code").value("MAP_CONTEXT_CHANGED"));
+        mvc.perform(get("/api/v1/airspaces/map-context").param("package_id",qingdao.path("package_id").asText())
+                        .param("revision",second.path("runtime").path("revision").asText()).header("Authorization",bearer(token)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.business_available").value(false));
 
         Path pointer = Path.of(properties.getDataDir()).toAbsolutePath().resolve("control/map-config.json");
         JsonNode config = json.readTree(Files.readAllBytes(pointer));

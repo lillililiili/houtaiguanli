@@ -223,6 +223,16 @@ public class MapPackageService {
         });
     }
 
+    void refreshRegionRuntime(RuntimeRow runtime, PackageRow target) {
+        registerConfigRollback(storage.readRuntimeConfig().orElse(null));
+        long now = clock.nowMillis();
+        long revision = Math.max(runtime.revision() + 1, now);
+        if (repository.updateRuntime(runtime.activePackageId(), runtime.previousPackageId(), runtime.version(),
+                revision, AuthContext.require().userId(), now) != 1) conflict();
+        storage.writeRuntimeConfig(runtimeConfig(target, revision,
+                target.activatedAt() == null ? now : target.activatedAt()));
+    }
+
     private CatalogDto catalogInternal() {
         RuntimeRow runtime = repository.runtime(false);
         List<PackageDto> items = repository.list().stream().map(MapPackageService::dto).toList();

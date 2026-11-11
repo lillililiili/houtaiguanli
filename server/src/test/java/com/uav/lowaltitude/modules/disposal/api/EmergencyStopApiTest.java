@@ -801,7 +801,7 @@ class EmergencyStopApiTest {
         assertThat(task.path("allowed_actions").toString()).doesNotContain("MANUAL_CONFIRM");
         String again = data(request("/api/v1/disposal-authorizations", requester, key(), Map.of("action_type", "COUNTERMEASURE",
                 "subject_kind", "UAV_EVENT", "subject_id", eventId, "channel", "COUNTERMEASURE_4CH",
-                "device_id", "estop-fixture-device", "reason", "再次处置"))
+                "device_id", fourChannel(), "reason", "再次处置"))
                 .andExpect(status().isCreated())).path("authorization_id").asText();
         request("/api/v1/disposal-authorizations/" + again + "/approve", operator, key(), Map.of("expected_version", 0))
                 .andExpect(status().isOk());
@@ -984,7 +984,7 @@ class EmergencyStopApiTest {
         if (execute) return historicalExecuting(action);
         String id = data(request("/api/v1/disposal-authorizations", requester, key(), Map.of("action_type", action,
                 "subject_kind", "UAV_EVENT", "subject_id", eventId, "channel", "COUNTERMEASURE_4CH",
-                "device_id", UUID.randomUUID().toString(), "reason", "急停回归测试"))
+                "device_id", fourChannel(), "reason", "急停回归测试"))
                 .andExpect(status().isCreated())).path("authorization_id").asText();
         request("/api/v1/disposal-authorizations/" + id + "/approve", operator, key(), Map.of("expected_version", 0))
                 .andExpect(status().isOk());
@@ -1056,6 +1056,8 @@ class EmergencyStopApiTest {
         jdbc.update("insert into app_user (user_id,account,name,role_code,status,password_hash,fail_count,scope_mode,"
                 + "permission_version,created_at,updated_at,version) values (?,?,?,?,'ACTIVE','unused',0,'ASSIGNED',0,0,0,0)",
                 id, "estop-" + key().substring(0, 8), "急停测试操作员", role);
+        // Positive device-control fixtures need actual membership, not only a data-scope grant.
+        jdbc.update("UPDATE app_user SET org_id=? WHERE user_id=?", ORG, id);
         jdbc.update("insert into app_user_data_scope (user_id,org_id,district_id) values (?,?,?)", id, ORG, DISTRICT);
         jdbc.update("insert into app_session (session_id,user_id,expire_at,ip,permission_version) values (?,?,?,'127.0.0.1',0)",
                 token, id, System.currentTimeMillis() + 3_600_000L);

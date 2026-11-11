@@ -47,6 +47,8 @@ class DirectDisposalBackgroundTest {
             jdbc.update("insert into app_role_permission(role_code,permission_code,permission_level,menu_enabled,created_at) values (?,?,'OP',false,current_timestamp)", role, permission);
         }
         jdbc.update("insert into app_user(user_id,account,name,role_code,status,password_hash,fail_count,scope_mode,permission_version,created_at,updated_at,version) values (?,?,?,?,'ACTIVE','unused',0,'ASSIGNED',0,0,0,0)", userId, role, "直接授权后台测试", role);
+        // A data-scope tuple is not a substitute for the operator's actual unit membership.
+        jdbc.update("UPDATE app_user SET org_id=? WHERE user_id=?", ORG, userId);
         jdbc.update("insert into app_user_data_scope(user_id,org_id,district_id) values (?,?,?)", userId, ORG, DISTRICT);
         eventId = UUID.randomUUID().toString();
         String alarmId = UUID.randomUUID().toString();

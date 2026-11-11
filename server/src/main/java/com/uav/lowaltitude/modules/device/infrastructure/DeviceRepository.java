@@ -551,16 +551,7 @@ public class DeviceRepository {
         if(managementOrg()!=null) return unitDeviceScope(params);
         var actor = com.uav.lowaltitude.platform.security.AuthContext.get();
         if (actor == null) return " AND 1=0";
-        if ("ALL".equals(actor.scopeMode())) return "";
-        if (!"ASSIGNED".equals(actor.scopeMode())) return " AND 1=0";
-        params.put("event_scope_user", actor.userId());
-        return """
-                 AND EXISTS (SELECT 1 FROM device_business_scope bs
-                 JOIN app_user_data_scope us ON us.org_id=bs.owner_org_id AND us.district_id=bs.district_id
-                 JOIN app_org o ON o.org_id=bs.owner_org_id AND o.enabled=TRUE
-                 JOIN app_district district ON district.district_id=bs.district_id AND district.enabled=TRUE
-                 WHERE bs.ops_device_id=d.device_id AND us.user_id=:event_scope_user)
-                """;
+        return deviceScope(params, actor);
     }
 
     public void addEvent(String eventId, String deviceId, String type, String level, String message, long now, boolean simulated) {
@@ -766,19 +757,10 @@ public class DeviceRepository {
     }
 
     public boolean canDeleteInScope(String id, String userId, String scopeMode) {
-        if(managementOrg()!=null) {
-            Map<String,Object> p=new HashMap<>(); p.put("unit_device_id",id);
-            return named.queryForObject("SELECT COUNT(*) FROM ops_device d WHERE d.device_id=:unit_device_id"+unitDeviceScope(p),p,Long.class)>0;
-        }
-        if ("ALL".equals(scopeMode)) return true;
-        if (!"ASSIGNED".equals(scopeMode)) return false;
-        return jdbc.queryForObject("""
-                SELECT COUNT(*) FROM device_business_scope bs
-                JOIN app_user_data_scope us ON us.org_id=bs.owner_org_id AND us.district_id=bs.district_id
-                JOIN app_org o ON o.org_id=bs.owner_org_id AND o.enabled=TRUE
-                JOIN app_district dd ON dd.district_id=bs.district_id AND dd.enabled=TRUE
-                WHERE bs.ops_device_id=? AND us.user_id=?
-                """, Long.class, id, userId) > 0;
+        Map<String,Object> params=new HashMap<>();
+        params.put("scope_device_id",id);
+        return named.queryForObject("SELECT COUNT(*) FROM ops_device d WHERE d.device_id=:scope_device_id"
+                + deviceScope(params,userId,scopeMode),params,Long.class)>0;
     }
 
     public int markDeleted(String id, long version, long now) {
@@ -1001,10 +983,18 @@ public class DeviceRepository {
 
     private String deviceScope(Map<String,Object> params, com.uav.lowaltitude.platform.security.AuthUser actor) {
         if(managementOrg()!=null) return unitDeviceScope(params);
-        if(actor==null || "ALL".equals(actor.scopeMode())) return "";
-        if(!"ASSIGNED".equals(actor.scopeMode())) return " AND 1=0";
-        params.put("device_scope_actor",actor.userId());
-        return """
+        // Internal observation/receipt workers have no session; their existing source policies remain.
+        if(actor==null) return "";
+        return deviceScope(params,actor.userId(),actor.scopeMode());
+    }
+
+    private String deviceScope(Map<String,Object> params, String userId, String scopeMode) {
+        if(managementOrg()!=null) return unitDeviceScope(params);
+        String ownership=DeviceOwnershipSql.forActor("d.device_id",userId,params);
+        if("ALL".equals(scopeMode)) return ownership;
+        if(!"ASSIGNED".equals(scopeMode)) return " AND 1=0";
+        params.put("device_scope_actor",userId);
+        return ownership + """
                  AND EXISTS(SELECT 1 FROM device_business_scope bs JOIN app_user_data_scope us
                      ON us.org_id=bs.owner_org_id AND us.district_id=bs.district_id
                      JOIN app_org org ON org.org_id=bs.owner_org_id AND org.enabled=TRUE

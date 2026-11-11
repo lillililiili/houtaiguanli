@@ -208,11 +208,11 @@ public class DisposalExecutionGateway {
      * 申请时就把明显用不了的设备挡下（BUG-03 / ZT-18）：停用、离线、状态未知、上报工作异常或故障。
      * 不然要等批准后执行才失败，而这条已批准的授权还会把同一事件的新申请挡到过期。
      * 设备忙不在此列——那是一时的，批准后多半已空出来，执行时仍会再查一遍。
-     * 台账里查不到（或不在本人设备范围内）的编号不在这里下结论，留给执行时按通道如实受阻。
+     * 设备不存在或不在本人设备范围内时，申请阶段即拒绝，不能占用一条无权执行的授权。
      */
     public String requestBlockReason(String deviceId) {
         Map<String, Object> device = deviceId == null || deviceId.isBlank() ? null : devices.find(deviceId.trim());
-        return device == null ? null : unavailableReason(device);
+        return device == null ? "设备不存在或不在当前可用范围内" : unavailableReason(device);
     }
 
     /** 设备为什么现在不能用来处置；能用时返回 null。文案直接给值班员看。 */

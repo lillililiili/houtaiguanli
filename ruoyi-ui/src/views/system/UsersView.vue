@@ -15,7 +15,7 @@ import { formatTime } from '@/utils/format'
 import { confirmDeletion } from '@/utils/deleteConfirmation'
 import { userTypeLabel } from '@/utils/userType'
 import { roleDisplayName, roleCopySource, userRoleDisplayName } from '@/utils/rolePresentation'
-import { DATA_SCOPE_OPTIONS, DEFAULT_DATA_SCOPE, dataScopeHint, dataScopeLabel, followsOrganization, isAssignableDataScope } from '@/utils/dataScope'
+import { DEFAULT_DATA_SCOPE, dataScopeLabel, followsOrganization, isAssignableDataScope } from '@/utils/dataScope'
 
 const auth = useAuthStore()
 const ALL_ORGS = '__all__'
@@ -185,7 +185,7 @@ function openUser(mode, row = null) {
     user_type: rowUserType(row),
     data_scope: row ? row.data_scope : DEFAULT_DATA_SCOPE
   }
-  if (formOrganization.value?.delegation_managed && userDialog.form.user_type === 'FRONTEND') userDialog.form.data_scope = 'OWN_ORG'
+  if (userDialog.form.user_type !== 'BACKEND' && !isAdmin(row) && row?.role_code !== 'ROLE-AUTOMATION' && userDialog.form.data_scope !== 'NONE') userDialog.form.data_scope = 'OWN_ORG'
   userDialog.visible = true
 }
 async function saveUser() {
@@ -357,14 +357,14 @@ onBeforeUnmount(() => { alive = false; listSequence++; catalogSequence++ })
         <el-alert v-else class="dialog-grid__wide" title="后台用户拥有全部后台菜单和管理功能，无需配置业务角色。" type="info" :closable="false" />
         <el-form-item v-if="userDialog.mode === 'create'" label="临时密码" required :error="userErrors.temporary_password"><el-input v-model="userDialog.form.temporary_password" type="password" show-password autocomplete="new-password" maxlength="32" /><small>6–32 位，包含大小写字母、数字和特殊字符。</small></el-form-item>
         <el-form-item label="数据范围" required class="dialog-grid__wide">
-          <el-radio-group v-model="userDialog.form.data_scope" :disabled="backendForm || formOrganization?.delegation_managed">
-            <el-radio v-for="option in DATA_SCOPE_OPTIONS" :key="option.value" :label="option.value">{{ option.label }}</el-radio>
+          <el-radio-group v-model="userDialog.form.data_scope" disabled>
+            <el-radio :label="userDialog.form.data_scope">{{ dataScopeLabel(userDialog.form.data_scope) }}</el-radio>
           </el-radio-group>
           <small v-if="isAdmin(userDialog.row)">超级管理员固定能看到全部单位的数据。</small>
+          <small v-else-if="userDialog.row?.role_code === 'ROLE-AUTOMATION'">自动规则账号沿用系统范围，不作为单位人员使用。</small>
           <small v-else-if="backendForm">后台用户固定管理全部单位；不自动获得前台反制操作授权。</small>
-          <small v-else-if="formOrganization?.delegation_managed">该单位已启用分权管理，前台人员固定查看本单位数据。</small>
-          <small v-else-if="!isAssignableDataScope(userDialog.form.data_scope)">当前为“{{ dataScopeLabel(userDialog.form.data_scope) }}”（早期审批设置）。不选就保持原样；选择后改为按所属单位确定范围。</small>
-          <small v-else>{{ dataScopeHint(userDialog.form.data_scope) }}告警、统计、导出和证据都按这个范围显示。</small>
+          <small v-else-if="userDialog.form.data_scope === 'NONE'">该账号尚无业务数据权限。</small>
+          <small v-else>只能看到所属单位的数据，不包含下级或其他单位。设备、目标、告警、统计、导出和证据都按这个范围显示。</small>
         </el-form-item>
         <el-alert v-if="scopeNeedsRelogin" class="dialog-grid__wide" title="保存后该用户需要重新登录，之后按新的数据范围查看。" type="warning" show-icon :closable="false" />
         <el-alert v-if="typeChanged" class="dialog-grid__wide" title="修改用户类型会撤销该账号全部旧会话，重新登录后按新类型访问。" type="warning" show-icon :closable="false" />

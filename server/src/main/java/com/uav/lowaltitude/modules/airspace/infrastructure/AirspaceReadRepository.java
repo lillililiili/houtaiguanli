@@ -37,6 +37,25 @@ public class AirspaceReadRepository {
         return count == null ? 0 : count;
     }
 
+    /** Include future entries even when their airspace is absent from the current spatial page. */
+    public OffsetDateTime nextMapChange(AirspaceQuery query, AccessDecision access) {
+        if (query.mapFilter() == null) return null;
+        Where where = where(new AirspaceQuery(null, query.sourceMode(), query.ownerOrgId(),
+                query.districtId(), null, query.keyword()), access);
+        if (query.kindCode() != null) {
+            where.sql().append(" AND av.kind_code=:kind_code");
+            where.parameters().put("kind_code", query.kindCode());
+        }
+        appendMapGeometry(where.sql(), where.parameters(), query.mapFilter());
+        where.parameters().put("map_at", query.mapFilter().at());
+        String candidates = "SELECT av.valid_from, av.valid_to FROM airspace a "
+                + "JOIN airspace_version av ON av.airspace_id=a.airspace_id" + where.sql();
+        return jdbc.query("WITH candidates AS (" + candidates + ") "
+                + "SELECT MIN(change_at) next_change_at FROM (SELECT valid_from change_at FROM candidates WHERE valid_from>:map_at "
+                + "UNION ALL SELECT valid_to change_at FROM candidates WHERE valid_to>:map_at) boundaries",
+                where.parameters(), rs -> rs.next() ? time(rs, "next_change_at") : null);
+    }
+
     public List<AirspaceRow> listAirspaces(AirspaceQuery query, AccessDecision access, int offset, int size) {
         Where where = where(query, access);
         where.parameters().put("offset", offset);
@@ -206,7 +225,7 @@ public class AirspaceReadRepository {
             sql.append(" AND (LOWER(a.airspace_no) LIKE :keyword OR LOWER(a.name) LIKE :keyword)");
             parameters.put("keyword", "%" + query.keyword().toLowerCase() + "%");
         }
-        if (query.kindCode() != null || query.validAt() != null) {
+        if (query.kindCode() != null || query.validAt() != null || query.mapFilter() != null) {
             // 类型与有效时点必须由同一个版本同时满足，不能把旧版本类型和当前版本时段交叉拼成虚假命中。
             sql.append(" AND EXISTS (SELECT 1 FROM airspace_version av WHERE av.airspace_id=a.airspace_id");
             if (query.kindCode() != null) {
@@ -218,9 +237,42 @@ public class AirspaceReadRepository {
                 sql.append(" AND av.valid_from<=:valid_at AND (av.valid_to IS NULL OR :valid_at<av.valid_to)");
                 parameters.put("valid_at", query.validAt());
             }
+            if (query.mapFilter() != null) {
+                if (query.validAt() == null) {
+                    // A non-effective row may be located by its nearest future (then latest past)
+                    // version. This is only a list candidate, never a fabricated current version.
+                    sql.append(" ").append("""
+                            AND ((av.valid_from<=:map_at AND (av.valid_to IS NULL OR :map_at<av.valid_to))
+                              OR (NOT EXISTS (SELECT 1 FROM airspace_version current_av
+                                    WHERE current_av.airspace_id=a.airspace_id AND current_av.valid_from<=:map_at
+                                      AND (current_av.valid_to IS NULL OR :map_at<current_av.valid_to))
+                                AND av.airspace_version_id=(SELECT candidate.airspace_version_id
+                                    FROM airspace_version candidate WHERE candidate.airspace_id=a.airspace_id
+                                    ORDER BY CASE WHEN candidate.valid_from>:map_at THEN 0 ELSE 1 END,
+                                      CASE WHEN candidate.valid_from>:map_at THEN candidate.valid_from END ASC NULLS LAST,
+                                      candidate.valid_from DESC, candidate.version_no DESC, candidate.airspace_version_id
+                                    FETCH FIRST 1 ROW ONLY)))
+                            """);
+                    parameters.put("map_at", query.mapFilter().at());
+                }
+                appendMapGeometry(sql, parameters, query.mapFilter());
+            }
             sql.append(")");
         }
         return new Where(sql, parameters);
+    }
+
+    private static void appendMapGeometry(StringBuilder sql, Map<String, Object> parameters,
+            com.uav.lowaltitude.modules.mapresource.application.MapRegionService.SpatialFilter filter) {
+        sql.append(" AND av.boundary IS NOT NULL AND ST_IsValid(av.boundary) AND ST_Intersects(av.boundary,ST_MakeEnvelope(:map_w,:map_s,:map_e,:map_n,4326))");
+        parameters.put("map_w", filter.bounds().get(0));
+        parameters.put("map_s", filter.bounds().get(1));
+        parameters.put("map_e", filter.bounds().get(2));
+        parameters.put("map_n", filter.bounds().get(3));
+        if (filter.geometry() != null) {
+            sql.append(" AND ST_Intersects(av.boundary,ST_Intersection(ST_SetSRID(ST_GeomFromGeoJSON(:map_geometry),4326),ST_MakeEnvelope(:map_w,:map_s,:map_e,:map_n,4326)))");
+            parameters.put("map_geometry", filter.geometry());
+        }
     }
 
     private static Where versionWhere(String airspaceId, AccessDecision access) {
@@ -283,7 +335,11 @@ public class AirspaceReadRepository {
     }
 
     public record AirspaceQuery(String kindCode, String sourceMode, String ownerOrgId,
-            String districtId, OffsetDateTime validAt, String keyword) {
+            String districtId, OffsetDateTime validAt, String keyword,
+            com.uav.lowaltitude.modules.mapresource.application.MapRegionService.SpatialFilter mapFilter) {
+        public AirspaceQuery(String kindCode,String sourceMode,String ownerOrgId,String districtId,OffsetDateTime validAt,String keyword) {
+            this(kindCode,sourceMode,ownerOrgId,districtId,validAt,keyword,null);
+        }
     }
 
     public record AirspaceRow(String airspaceId, String airspaceNo, String name, String sourceMode,

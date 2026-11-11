@@ -11,6 +11,7 @@ import { useAuthStore } from '@/stores/auth'
 import { roleDisplayName, roleCopySource } from '@/utils/rolePresentation'
 import { isBusinessMenu } from '@/config/businessMenus'
 import { applyMenuEnabled, applyMenuLevel, inconsistentMenus } from './roles/menuPermissionDraft'
+import UnitDelegationDialog from './organization/UnitDelegationDialog.vue'
 
 const auth = useAuthStore()
 const loading = ref(false)
@@ -22,7 +23,8 @@ const actionCatalog = ref([])
 const organizationNames = ref({})
 const organizations = ref([])
 const roleContext = ref('global'), contextOrgId = ref('')
-const unitOrganizations = computed(() => organizations.value.filter(org => org.delegation_managed || roles.value.some(role => role.owner_org_id === org.org_id)))
+const contextOrganization = computed(() => organizations.value.find(org => org.org_id === contextOrgId.value))
+const delegationDialog = reactive({ visible: false, organization: null })
 const contextRoles = computed(() => roles.value.filter(role => roleContext.value === 'global' ? !role.owner_org_id : Boolean(contextOrgId.value) && role.owner_org_id === contextOrgId.value))
 const unitCeiling = ref(null)
 const createCeiling = ref(null)
@@ -49,6 +51,26 @@ const moduleLabels = { organizations: '单位资料（用户管理）', devices:
 const actionLabels = { create: '新增', read: '查看', update: '修改', delete: '删除', enable: '启用', disable: '停用', export: '导出', operate: '操作', authorize: '授权', reset_password: '重置密码', preview: '预览' }
 moduleLabels.responsePlans = '规则管理'
 const canOperate = computed(() => auth.hasPermission('roles.auth'))
+const canConfigureUnit = computed(() => auth.hasPermission('users.auth'))
+const createDisabledReason = computed(() => {
+  if (!canOperate.value) return '当前账号没有新增角色权限。'
+  if (loading.value) return '正在读取角色及单位数据。'
+  if (roleContext.value !== 'unit') return ''
+  if (!organizations.value.length) return '暂无单位，请先在用户管理新增单位。'
+  if (!contextOrganization.value) return '请先选择单位，再新增单位角色。'
+  if (contextOrganization.value.enabled === false) return '该单位已停用，暂不能新增单位角色。'
+  if (!contextOrganization.value.delegation_managed) return '该单位尚未配置单位授权，请先指定管理员并设置单位权限。'
+  return ''
+})
+const emptyRoleDescription = computed(() => {
+  if (roleContext.value === 'unit') {
+    if (!organizations.value.length) return '暂无单位，请先在用户管理新增单位'
+    if (!contextOrganization.value) return '请先选择单位'
+    if (!contextOrganization.value.delegation_managed) return '该单位尚未配置单位授权'
+    if (!contextRoles.value.length) return '本单位暂无角色，可点击“新增单位角色”创建'
+  }
+  return query.value.trim() ? '未找到匹配角色' : '暂无角色'
+})
 const locked = computed(() => detail.value?.role_code === 'ROLE-ADMIN')
 const filteredRoles = computed(() => {
   const text = query.value.trim().toLowerCase()
@@ -197,7 +219,7 @@ async function savePermissions() {
 
 async function openCreate() {
   const owner = roleContext.value === 'unit' ? contextOrgId.value : null
-  if (!canOperate.value || roleContext.value === 'unit' && !owner) return
+  if (createDisabledReason.value) return
   let ceiling = null
   if (owner) {
     try { ceiling = await unitAdministrationApi.delegation(owner) }
@@ -207,8 +229,13 @@ async function openCreate() {
   createCeiling.value = ceiling
   createDialog.owner_org_id = owner
   createDialog.form = { name: '', description: '' }
-  createDialog.permissions = (ceiling?.catalog?.permissions || catalog.value).map(item => ({ ...item, level: 'NONE', menu_enabled: false }))
+  // 平台新增接口要求完整矩阵；单位目录仅用于限制可授范围，隐藏项仍明确提交无权限。
+  createDialog.permissions = catalog.value.map(item => ({ ...item, level: 'NONE', menu_enabled: false }))
   createDialog.visible = true
+}
+function openUnitDelegation() {
+  if (!canConfigureUnit.value || !contextOrganization.value || contextOrganization.value.enabled === false) return
+  Object.assign(delegationDialog, { visible: true, organization: contextOrganization.value })
 }
 async function createRole() {
   if (createDialog.busy) return
@@ -258,11 +285,17 @@ onMounted(loadAll)
 <template>
   <div class="page-stack page-stack--viewport">
     <PageHeader title="角色管理" description="配置前台用户的业务角色；后台用户固定拥有全部后台功能。">
-      <el-button type="primary" :disabled="!canOperate || (roleContext === 'unit' && !contextOrgId)" @click="openCreate">{{ roleContext === 'unit' ? '新增单位角色' : '新增角色' }}</el-button>
+      <el-button type="primary" :disabled="Boolean(createDisabledReason)" :title="createDisabledReason" @click="openCreate">{{ roleContext === 'unit' ? '新增单位角色' : '新增角色' }}</el-button>
     </PageHeader>
     <ErrorAlert :message="error" @retry="loadAll" />
     <el-tabs v-model="roleContext" class="role-context-tabs"><el-tab-pane label="全局角色" name="global" /><el-tab-pane label="单位角色" name="unit" /></el-tabs>
-    <div v-if="roleContext === 'unit'" class="role-context-unit"><label for="role-owner">选择单位</label><el-select id="role-owner" v-model="contextOrgId" filterable clearable placeholder="先选择单位，再查看或新增角色" aria-label="选择角色所属单位"><el-option v-for="org in unitOrganizations" :key="org.org_id" :value="org.org_id" :label="org.name || org.org_id" /></el-select></div>
+    <template v-if="roleContext === 'unit'">
+      <div class="role-context-unit"><label for="role-owner">选择单位</label><el-select id="role-owner" v-model="contextOrgId" filterable clearable placeholder="先选择单位，再查看或新增角色" aria-label="选择角色所属单位"><el-option v-for="org in organizations" :key="org.org_id" :value="org.org_id" :label="org.name || org.org_id" /></el-select></div>
+      <div class="unit-role-guidance" role="status" aria-live="polite">
+        <p>{{ createDisabledReason || '单位管理员继承本单位已开放的全部权限；本页角色用于分配给普通人员。' }}<span v-if="contextOrganization && !contextOrganization.delegation_managed && !canConfigureUnit"> 请联系有单位授权权限的平台人员配置。</span></p>
+        <el-button v-if="contextOrganization && contextOrganization.enabled !== false && !contextOrganization.delegation_managed && canConfigureUnit" type="primary" plain @click="openUnitDelegation">配置单位授权</el-button>
+      </div>
+    </template>
     <section v-loading="loading" class="content-card roles-layout viewport-fill">
       <aside class="role-sidebar">
         <header class="role-sidebar__header">
@@ -286,7 +319,7 @@ onMounted(loadAll)
             <span v-if="roleCopySource(role)" class="role-copy-source">{{ roleCopySource(role) }}</span>
             <span v-if="role.owner_org_id" class="role-item__organization"><span>所属单位</span><strong>{{ roleOrganization(role) }}</strong></span>
           </button>
-          <el-empty v-if="!filteredRoles.length" :image-size="60" :description="roleContext === 'unit' && !contextOrgId ? '请先选择单位' : '未找到匹配角色'" />
+          <el-empty v-if="!filteredRoles.length" :image-size="60" :description="emptyRoleDescription" />
         </nav>
       </aside>
       <main v-if="detail" class="role-detail">
@@ -343,7 +376,7 @@ onMounted(loadAll)
           </el-tab-pane>
         </el-tabs>
         <footer class="save-bar"><span role="status" aria-live="polite">{{ dirty ? '有尚未保存的权限改动' : '当前显示已生效权限' }}</span><div class="save-actions"><el-button :disabled="!dirty" @click="discard">放弃改动</el-button><el-button type="primary" :disabled="!canOperate || !dirty || locked" @click="savePermissions">保存并立即生效</el-button></div></footer>
-      </main><el-empty v-else description="请选择角色" />
+      </main><el-empty v-else :description="contextRoles.length ? '请选择角色' : emptyRoleDescription" />
     </section>
 
     <el-dialog v-model="createDialog.visible" :title="createDialog.owner_org_id ? `新增单位角色 · ${organizationNames[createDialog.owner_org_id] || createDialog.owner_org_id}` : '新增全局角色'" width="860px" destroy-on-close>
@@ -373,12 +406,14 @@ onMounted(loadAll)
       </div>
       <template #footer><el-button @click="createDialog.visible=false">取消</el-button><el-button type="primary" :loading="createDialog.busy" @click="createRole">创建并立即生效</el-button></template>
     </el-dialog>
+    <UnitDelegationDialog v-if="delegationDialog.visible" v-model:visible="delegationDialog.visible" :organization="delegationDialog.organization" @saved="loadAll" />
   </div>
 </template>
 
 <style scoped>
 .role-copy-source{font-size:12px;line-height:1.6;color:var(--admin-muted);overflow-wrap:anywhere}.role-copy-note{margin-top:12px;overflow-wrap:anywhere}.role-copy-note strong{font-size:13px;color:var(--admin-text)}.role-copy-note p{font-size:12px}
 .role-context-tabs :deep(.el-tabs__header){margin:0}.role-context-unit{display:flex;align-items:center;gap:14px}.role-context-unit .el-select{width:min(500px,100%)}
+.unit-role-guidance{display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:12px 16px;border:1px solid var(--admin-border);border-radius:8px;background:var(--admin-primary-soft)}.unit-role-guidance p{flex:1;min-width:220px;margin:0;color:var(--admin-text);line-height:1.6;font-size:13px}
 .action-row .el-radio-group{display:flex;flex:none;flex-wrap:nowrap;gap:14px}.action-row :deep(.el-radio){margin-right:0}.action-row :deep(.el-radio__label){padding-left:5px}.business-device-permission{margin-bottom:12px}
 .roles-layout{display:grid;grid-template-columns:minmax(248px,276px) minmax(0,1fr);grid-template-rows:minmax(0,1fr);min-height:0;border:1px solid var(--admin-border);border-radius:10px;overflow:hidden;background:var(--admin-card);box-shadow:var(--admin-shadow)}
 .role-sidebar{display:flex;min-width:0;min-height:0;flex-direction:column;border-right:1px solid var(--admin-border);background:#f8fafc}.role-sidebar__header{flex:none;padding:16px;border-bottom:1px solid var(--admin-border);background:var(--admin-card)}.role-sidebar__title{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:12px}.role-sidebar__title strong,.role-sidebar__title small{display:block}.role-sidebar__title strong{color:var(--admin-text);font-size:15px}.role-sidebar__title small{margin-top:4px;color:var(--admin-muted);font-size:12px}.role-count{display:grid;min-width:28px;height:24px;padding:0 8px;place-items:center;border-radius:12px;color:var(--admin-primary);background:var(--admin-primary-soft);font:700 12px/1 var(--app-font-mono)}

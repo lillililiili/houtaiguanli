@@ -8,7 +8,10 @@ public final class AirspaceDtos {
     private AirspaceDtos() {
     }
 
-    public record PageDto<T>(List<T> items, int page, int size, long total) {
+    public record PageDto<T>(List<T> items, int page, int size, long total, Long nextChangeAt) {
+        public PageDto(List<T> items, int page, int size, long total) {
+            this(items, page, size, total, null);
+        }
     }
 
     public record FieldIssueDto(String field, String reasonCode) {
