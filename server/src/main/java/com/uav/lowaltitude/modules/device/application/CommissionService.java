@@ -73,6 +73,8 @@ public class CommissionService {
         if (device == null || !repository.deviceInScope(deviceId, user)) throw notFound("DEVICE_NOT_FOUND", "设备不存在或不在授权范围内");
         if (!asBoolean(device.get("enabled")))
             throw new ApiException(HttpStatus.CONFLICT, "DEVICE_NOT_OPERABLE", "停用设备不能发起调测");
+        if (com.uav.lowaltitude.integration.device.DeviceProtocolCodes.EO_VIDEO_ONLY_V1.equals(text(device,"protocol_code")))
+            throw new ApiException(HttpStatus.BAD_REQUEST,"VIDEO_ONLY_DEVICE","仅视频设备不支持控制协议调测，请在视频工作区检查画面");
         if (previousTaskId != null) {
             Task previous = required(previousTaskId, user);
             if (!deviceId.equals(previous.deviceId()))

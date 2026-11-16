@@ -59,7 +59,8 @@ public class CommissionDeviceInformationService {
         boolean simulatorDevice = Boolean.TRUE.equals(device.get("simulated"))
                 && List.of("replay", "mock").contains(text(device, "source_mode"));
         // MQTT 设备同样可调测：平台核对自身的 MQTT 会话、订阅与已接收上报（MqttCommissionCheck）
-        boolean taskSupported = true;
+        boolean taskSupported = !com.uav.lowaltitude.integration.device.DeviceProtocolCodes.EO_VIDEO_ONLY_V1.equals(protocol);
+        if (!taskSupported) notes.add("仅视频接入，不支持控制协议调测；请在视频工作区检查原始画面和设备 AI 画面。");
         if (simulatorDevice && mqttProtocol)
             notes.add("这是设备模拟器对象，调测核对平台实际收到的模拟器上报；结果标为模拟，不代表现场协议验收。");
         if (!mqttProtocol) {

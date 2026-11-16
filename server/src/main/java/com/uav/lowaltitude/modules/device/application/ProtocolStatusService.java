@@ -36,6 +36,9 @@ public class ProtocolStatusService {
         Map<String, Object> device = devices.find(deviceId);
         if (device == null) throw new ApiException(HttpStatus.NOT_FOUND, "DEVICE_NOT_FOUND", "设备不存在");
         String protocolCode = text(device, "protocol_code");
+        if (DeviceProtocolCodes.EO_VIDEO_ONLY_V1.equals(protocolCode))
+            return new ProtocolStatus(deviceId,protocolCode,"1",text(device,"source_mode"),"NOT_APPLICABLE",
+                    "仅视频接入，不建立设备控制会话；请在视频工作区检查各路画面",Map.of("control_supported",false));
         if (DeviceProtocolCodes.LINGYUN_MQTT_V8_6.equals(protocolCode)
                 || DeviceProtocolCodes.EO_EDGE_MQTT_20250826.equals(protocolCode)) {
             Map<String,Object> details=mqtt.status(deviceId);

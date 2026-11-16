@@ -7,6 +7,8 @@ export const deviceApi = {
   onboardingOptions: () => request({ url: '/v1/devices/onboarding-options' }),
   detail: id => request({ url: `/v1/devices/${encodeURIComponent(id)}` }),
   onboard: (body, key = newIdempotencyKey('device-onboard')) => mutation('post', '/v1/devices/onboard', body, { idempotencyKey: key }),
+  createLiveVideo: (body, key = newIdempotencyKey('video-device-create')) => mutation('post', '/v1/live-video-devices', body, { idempotencyKey: key }),
+  updateLiveVideo: (id, body, key = newIdempotencyKey('video-device-update')) => mutation('put', `/v1/live-video-devices/${encodeURIComponent(id)}`, body, { idempotencyKey: key }),
   update: (id, body, key = newIdempotencyKey('device-update')) => mutation('put', `/v1/devices/${encodeURIComponent(id)}`, body, { idempotencyKey: key }),
   elevation: (id, body) => mutation('put', `/v1/devices/${encodeURIComponent(id)}/elevation`, body),
   remove: (id, body, key = newIdempotencyKey('device-delete')) => mutation('delete', `/v1/devices/${encodeURIComponent(id)}`, body, { idempotencyKey: key }),

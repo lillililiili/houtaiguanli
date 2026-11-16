@@ -173,7 +173,7 @@ public class VideoMediaClient {
         return session.upstream();
     }
     private static void validatePath(String path) {
-        if (path == null || !path.matches("qa/[a-f0-9-]{36}"))
+        if (path == null || !path.matches("(?:qa|live)/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}"))
             throw new ApiException(HttpStatus.BAD_REQUEST, "VIDEO_STREAM_INVALID", "视频流标识无效");
     }
     private byte[] proxyManifest(String path,byte[] data) {

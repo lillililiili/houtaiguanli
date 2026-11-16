@@ -17,6 +17,17 @@ import com.uav.lowaltitude.platform.query.StatisticsScope;
 @Repository
 public class DeviceRepository {
 
+    /** Only a passive source owned exclusively by this real EO catalog row can follow its enable state. */
+    public boolean isDedicatedVideoSource(String id) {
+        return jdbc.queryForObject("""
+                SELECT COUNT(*) FROM ops_device d JOIN ops_integration_source s ON s.source_id=d.source_id
+                WHERE d.device_id=? AND d.source_id=d.device_id AND d.device_type_code='eo'
+                AND d.source_mode='live' AND d.simulated=FALSE AND d.deleted_at IS NULL
+                AND s.protocol_code='EO_VIDEO_ONLY_V1' AND s.source_mode='live' AND s.simulated=FALSE
+                AND NOT EXISTS(SELECT 1 FROM ops_device other WHERE other.source_id=s.source_id AND other.device_id<>d.device_id)
+                """,Long.class,id)==1;
+    }
+
     // One read-time interpretation for detail, filtering, sorting, reports and aggregates.
     // Use the application clock rather than database wall time so every caller shares the freshness contract.
     private static final String EFFECTIVE_CONNECTIVITY = """

@@ -23,12 +23,13 @@ import { useFlightDistance } from './deviceFlightDistance.js';
 
 const MQTT_PROTOCOL = 'LINGYUN_MQTT_V8_6';
 const EO_PROTOCOL = 'EO_EDGE_MQTT_20250826';
+const VIDEO_PROTOCOL = 'EO_VIDEO_ONLY_V1';
 const RADAR_PROTOCOL = 'RADAR_TCP_V3_0_0';
 const COUNTER_PROTOCOL = 'COUNTERMEASURE_TCP_4CH_V2_0';
 const isMqttProtocol = code => [MQTT_PROTOCOL, EO_PROTOCOL].includes(code);
 const deviceTypes = [
   { code: 'radar', name: '雷达', protocols: [RADAR_PROTOCOL, MQTT_PROTOCOL] },
-  { code: 'eo', name: '光电设备', protocols: [EO_PROTOCOL] },
+  { code: 'eo', name: '光电设备', protocols: [VIDEO_PROTOCOL, EO_PROTOCOL] },
   { code: 'counter', name: '四通道反制设备', protocols: [COUNTER_PROTOCOL] },
   { code: 'weather_sensor', name: '天气传感器', protocols: [] },
   { code: 'adsb_receiver', name: 'ADS-B 航班接收机', protocols: [] },
@@ -125,6 +126,9 @@ function elevationChange() {
 }
 const isWeather = computed(() => selectedType.value === 'weather_sensor');
 const isAdsb = computed(() => selectedType.value === 'adsb_receiver');
+const isVideoOnly = computed(() => deviceForm.protocol_code === VIDEO_PROTOCOL);
+const videoManagedByPlatform = computed(() => unitMode.value && selectedType.value === 'eo'
+  && (!deviceDialog.editing || isVideoOnly.value));
 const usesDemoConfiguration = computed(() => !deviceDialog.editing
   && Boolean(deviceTypes.find(type => type.code === selectedType.value)?.protocols.length)
   && deviceTypes.find(type => type.code === selectedType.value).protocols.every(isMqttProtocol));
@@ -326,7 +330,7 @@ async function openDevice(row = null) {
       }
       if (current.protocol_code === COUNTER_PROTOCOL) await flightDistance.load(row.device_id);
       selectedType.value = current.protocol_code === RADAR_PROTOCOL ? 'radar' : current.protocol_code === COUNTER_PROTOCOL ? 'counter'
-        : current.protocol_code === EO_PROTOCOL ? 'eo' : deviceForm.device_type_abbr;
+        : [EO_PROTOCOL, VIDEO_PROTOCOL].includes(current.protocol_code) ? 'eo' : deviceForm.device_type_abbr;
     }
     deviceDialog.visible = true;
   } catch (e) { ElMessage.error(e.message || '接入配置加载失败'); }
@@ -364,13 +368,13 @@ function mqttPayload(values, version, location) {
 }
 
 async function saveDevice() {
-  if (!canOperate.value || deviceDialog.saving || !selectedType.value || usesDemoConfiguration.value) return;
+  if (!canOperate.value || deviceDialog.saving || !selectedType.value || usesDemoConfiguration.value || videoManagedByPlatform.value) return;
   if (isMqttTransport.value && !deviceDialog.editing) return;
   if (!isWeather.value && !isAdsb.value && !availableProtocols.value.some(item => item.protocol_code === deviceForm.protocol_code)) return;
   if (deviceDialog.optionsError || deviceDialog.optionsLoading) return;
   if (!await deviceFormRef.value.validate().catch(() => false) || deviceDialog.saving) return;
   let location, elevation = null;
-  try { location = locationValues(); if (!isWeather.value) elevation = elevationChange(); }
+  try { location = isVideoOnly.value ? {} : locationValues(); if (!isWeather.value && !isVideoOnly.value) elevation = elevationChange(); }
   catch (e) { ElMessage.error(e.message); return; }
   const distanceProblem = isCountermeasure.value ? flightDistance.validate() : null;
   if (distanceProblem) { ElMessage.error(distanceProblem); return; }
@@ -395,6 +399,13 @@ async function saveDevice() {
         station_guid: deviceForm.station_guid?.trim() || null, version: deviceForm.version };
       const receiver = deviceDialog.editing ? await adsbReceiversApi.update(deviceDialog.row.device_id, payload) : await adsbReceiversApi.create(payload);
       saved = { device: receiver };
+    } else if (isVideoOnly.value) {
+      const payload = { device_no: deviceForm.device_no.trim(), name: deviceForm.name.trim(),
+        vendor: deviceForm.vendor?.trim() || null, model: deviceForm.model?.trim() || null,
+        address: deviceForm.address?.trim() || null, owner_org_id: tcpOrg, district_id: tcpDistrict,
+        version: current?.device?.version ?? null };
+      saved = deviceDialog.editing ? await deviceApi.updateLiveVideo(deviceDialog.row.device_id, payload, key)
+        : await deviceApi.createLiveVideo(payload, key);
     } else if (isMqttTransport.value) {
       const payload = mqttPayload(deviceForm, current?.device?.version, location);
       saved = await deviceApi.update(deviceDialog.row.device_id, payload, key);
@@ -440,7 +451,10 @@ async function saveDevice() {
 async function toggleDevice(row) {
   if (!canOperate.value) return;
   try {
-    const { value } = await ElMessageBox.prompt(`${row.enabled ? '停用后会断开协议连接，并拒绝新建调测任务。' : '启用后会按配置重新建立协议连接。'}请输入操作原因：`, `${row.enabled ? '停用' : '启用'}设备 · ${formatDeviceNo(row.device_no)}`, { inputType: 'textarea', inputValidator: value => value?.trim().length >= 2 || '原因至少填写 2 个字符', confirmButtonText: '确认', cancelButtonText: '取消' });
+    const consequence = row.protocol_code === VIDEO_PROTOCOL
+      ? (row.enabled ? '停用后将拒绝读取该设备的视频。' : '启用后允许按现有绑定读取视频，实际可播放状态仍须检查。')
+      : (row.enabled ? '停用后会断开协议连接，并拒绝新建调测任务。' : '启用后会按配置重新建立协议连接。');
+    const { value } = await ElMessageBox.prompt(`${consequence}请输入操作原因：`, `${row.enabled ? '停用' : '启用'}设备 · ${formatDeviceNo(row.device_no)}`, { inputType: 'textarea', inputValidator: value => value?.trim().length >= 2 || '原因至少填写 2 个字符', confirmButtonText: '确认', cancelButtonText: '取消' });
     await deviceApi.setEnabled(row.device_id, { enabled: !row.enabled, version: row.version, reason: value.trim() });
     ElMessage.success(`设备已${row.enabled ? '停用' : '启用'}，审计记录已写入`); await loadList();
   } catch (e) { if (e !== 'cancel' && e !== 'close') ElMessage.error(e.message || String(e)); }
@@ -522,7 +536,8 @@ onBeforeUnmount(() => { mapWarmup.abort(); alive = false; detailSequence++; });
             <button v-for="item in availableDeviceTypes" :key="item.code" type="button" class="access-type" :class="{ selected: selectedType === item.code }" :aria-pressed="selectedType === item.code" :disabled="deviceDialog.editing || deviceDialog.saving" @click="selectDeviceType(item)">{{ item.name }}</button>
           </div>
         </section>
-        <el-alert v-if="usesDemoConfiguration" class="demo-access-note" title="此类型沿用现有演示配置" description="请启动现有演示环境和模拟器，在设备列表中选择已登记设备进行资料编辑、实时监测及接入调测。若缺少模拟设备或上报，请检查演示环境；无需在此新增 MQTT 连接或重复登记设备。" type="info" :closable="false" show-icon />
+        <el-alert v-if="videoManagedByPlatform" class="demo-access-note" title="真实光电视频的登记和资料维护由平台管理员办理" description="登记后，单位按本单位已有权限查看设备及视频。已有边端协同设备可继续从台账编辑。" type="info" :closable="false" show-icon />
+        <el-alert v-else-if="usesDemoConfiguration" class="demo-access-note" title="此类型沿用现有演示配置" description="请启动现有演示环境和模拟器，在设备列表中选择已登记设备进行资料编辑、实时监测及接入调测。若缺少模拟设备或上报，请检查演示环境；无需在此新增 MQTT 连接或重复登记设备。" type="info" :closable="false" show-icon />
         <template v-else-if="selectedType">
           <section class="access-section">
             <div class="access-section-title"><span class="access-step-number">2</span><h3>设备基本资料</h3><small>* 为必填项</small></div>
@@ -533,7 +548,7 @@ onBeforeUnmount(() => { mapWarmup.abort(); alive = false; detailSequence++; });
               <el-form-item label="型号"><el-input v-model="deviceForm.model" maxlength="128" placeholder="请输入设备型号" /></el-form-item>
               <el-form-item label="所属单位 / 区域" prop="scope_key" :rules="[{required:true,message:'请选择所属单位及区域'}]"><el-select v-model="deviceForm.scope_key" :disabled="deviceDialog.editing && (isWeather || isAdsb || isMqttTransport || Boolean(deviceDialog.current?.device?.owner_org_id))" placeholder="请选择单位及区域"><el-option v-for="item in scopes" :key="`${item.org_id}/${item.district_id}`" :label="`${item.org_name} / ${item.district_name}`" :value="`${item.org_id}/${item.district_id}`" /></el-select></el-form-item>
               <el-form-item v-if="!isMqttTransport" label="安装位置"><el-input v-model="deviceForm.address" maxlength="256" placeholder="例如：园区东门楼顶" /></el-form-item>
-              <div v-if="!isWeather" class="wide coordinate-section">
+              <div v-if="!isWeather && !isVideoOnly" class="wide coordinate-section">
                 <div class="coordinate-section-heading"><div><b>地图位置</b><span>可选，仅接收 WGS-84 坐标；手工录入前请核实坐标系，地图选点自动使用 WGS-84</span></div><div><el-button size="small" @click="clearDevicePosition">清空坐标</el-button><el-button size="small" type="primary" plain @click="coordinatePickerOpen = !coordinatePickerOpen">{{ coordinatePickerOpen ? '收起地图' : '打开地图选点' }}</el-button></div></div>
                 <el-alert v-if="unsupportedCoordinateSystem" type="warning" :closable="false" show-icon :title="`已有坐标系：${deviceForm.coordinate_system || '未声明'}，无法按 WGS-84 保存`" description="请清空后录入已核实的 WGS-84 坐标，或重新地图选点；系统不会自动转换坐标。" />
                 <div class="coordinate-fields">
@@ -565,9 +580,10 @@ onBeforeUnmount(() => { mapWarmup.abort(); alive = false; detailSequence++; });
             <el-alert v-if="deviceDialog.optionsError" :title="deviceDialog.optionsError" type="error" :closable="false"><el-button link @click="refreshAccessOptions">重新加载接入资料</el-button></el-alert>
           </section>
           <section class="access-section">
-            <div class="access-section-title"><span class="access-step-number">3</span><h3>{{ isWeather ? '接入状态' : '接入配置' }}</h3><el-tag v-if="isWeather" class="access-mode-tag" type="warning" effect="plain">协议待确认</el-tag><el-tag v-else-if="isAdsb" class="access-mode-tag" effect="plain">网络接入</el-tag><el-tag v-else-if="deviceForm.protocol_code" class="access-mode-tag" effect="plain">{{ isMqttTransport ? '沿用已有配置' : 'TCP 直连' }}</el-tag></div>
+            <div class="access-section-title"><span class="access-step-number">3</span><h3>{{ isWeather ? '接入状态' : '接入配置' }}</h3><el-tag v-if="isWeather" class="access-mode-tag" type="warning" effect="plain">协议待确认</el-tag><el-tag v-else-if="isAdsb" class="access-mode-tag" effect="plain">网络接入</el-tag><el-tag v-else-if="deviceForm.protocol_code" class="access-mode-tag" effect="plain">{{ isVideoOnly ? '仅视频' : isMqttTransport ? '沿用已有配置' : 'TCP 直连' }}</el-tag></div>
             <el-alert v-if="isWeather" title="厂家协议待确认，当前仅登记设备档案" description="天气传感器统一纳入设备台账。协议确认前无需填写设备地址、端口或 MQTT 连接，登记后保持停用与待接入。" type="warning" :closable="false" show-icon />
             <div v-else-if="isAdsb" class="access-protocol-row"><el-form-item label="接入协议"><el-input model-value="ADS-B 航班数据" disabled /></el-form-item></div>
+            <el-alert v-else-if="isVideoOnly" title="真实光电（仅视频）" description="登记后由维护人员绑定原始画面和设备 AI 画面。此接入方式仅供观看，不提供云台、跟踪或重启控制；未接入的设备健康和心跳保持未知。" type="info" :closable="false" show-icon />
             <template v-else>
               <div class="access-protocol-row"><el-form-item label="接入协议" prop="protocol_code" :rules="[{required:true,message:'请选择接入协议'}]"><el-select v-model="deviceForm.protocol_code" :disabled="deviceDialog.editing || availableProtocols.length === 1" @change="clearProtocolFields"><el-option v-for="item in availableProtocols" :key="item.protocol_code" :label="`${item.name} · v${item.version}`" :value="item.protocol_code" /></el-select></el-form-item><span class="muted">仅展示当前设备类型已支持的协议</span></div>
               <el-alert v-if="!availableProtocols.length" title="当前没有可用的接入协议，请刷新后重试" type="warning" :closable="false" />
@@ -599,7 +615,7 @@ onBeforeUnmount(() => { mapWarmup.abort(); alive = false; detailSequence++; });
         </template>
         <el-empty v-else description="请选择需要接入的设备类型" :image-size="65" />
       </el-form>
-      <template #footer><div class="access-footer"><span>{{ usesDemoConfiguration ? '模拟设备由现有演示环境提供。' : isWeather ? '仅保存设备档案，保持停用与待接入。' : isAdsb ? '持续收到航班数据时设备显示在线。' : '配置保存后，以实际连接与有效报文确认状态。' }}</span><div><el-button :disabled="deviceDialog.saving" @click="deviceDialog.visible=false">取消</el-button><el-button type="primary" :loading="deviceDialog.saving" :disabled="!selectedType || usesDemoConfiguration || (!isWeather && !isAdsb && !deviceForm.protocol_code) || deviceDialog.optionsLoading || Boolean(deviceDialog.optionsError) || (isMqttTransport && !selectedBroker)" @click="saveDevice">{{ isWeather ? '保存档案' : deviceDialog.editing ? '保存' : '保存接入配置' }}</el-button></div></div></template>
+      <template #footer><div class="access-footer"><span>{{ videoManagedByPlatform ? '请联系平台管理员办理。' : isVideoOnly ? '登记后还需绑定媒体并实测播放。' : usesDemoConfiguration ? '模拟设备由现有演示环境提供。' : isWeather ? '仅保存设备档案，保持停用与待接入。' : isAdsb ? '持续收到航班数据时设备显示在线。' : '配置保存后，以实际连接与有效报文确认状态。' }}</span><div><el-button :disabled="deviceDialog.saving" @click="deviceDialog.visible=false">取消</el-button><el-button type="primary" :loading="deviceDialog.saving" :disabled="!selectedType || usesDemoConfiguration || videoManagedByPlatform || (!isWeather && !isAdsb && !deviceForm.protocol_code) || deviceDialog.optionsLoading || Boolean(deviceDialog.optionsError) || (isMqttTransport && !selectedBroker)" @click="saveDevice">{{ isWeather ? '保存档案' : deviceDialog.editing ? '保存' : '保存接入配置' }}</el-button></div></div></template>
     </el-dialog>
 
   </section>

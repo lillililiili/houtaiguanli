@@ -44,7 +44,9 @@ public class DeviceProtocolService {
                                 new Field("wire_encoding", "enum", true, "AUTO/RAW_BYTES/ASCII_HEX_SPACED/ASCII_HEX_COMPACT"),
                                 new Field("poll_interval_millis", "integer", true, "1000–60000"),
                                 new Field("relay_set", "note", false, "0x11/0x12/0x13 经 REST 与处置通道下发；调测/轮询仍只发 0x10；停止=全关 0x00，不是急停")),
-                        Map.of("host", "192.168.0.7", "port", 10006), true));
+                        Map.of("host", "192.168.0.7", "port", 10006), true),
+                new ProtocolDescriptor(DeviceProtocolCodes.EO_VIDEO_ONLY_V1, "真实光电（仅视频）", "1",
+                        List.of("LIVE_VIDEO_READ"), List.of(), Map.of("transport", "MEDIA", "control", "UNSUPPORTED"), false));
     }
 
     public record ProtocolDescriptor(String protocolCode, String name, String version,

@@ -90,7 +90,8 @@ class FeatureMigrationLineagePostgresTest {
         }
         var upgrade = configuration(); MigrationLineage.configure(upgrade);
         assertThat(upgrade.isValidateOnMigrate()).isTrue();
-        upgrade.load().migrate();
+        // Verify the independent feature merge before the later, explicitly authorized scope tightening.
+        upgrade.target("202610279001").load().migrate();
         assertThat(history().subList(0, before.size())).containsExactlyElementsOf(before);
         assertThat(column("disposal_authorization", "countermeasure_mode")).isEqualTo(1);
         assertThat(column("airspace", "deleted_at")).isEqualTo(1);
@@ -108,6 +109,16 @@ class FeatureMigrationLineagePostgresTest {
         if (!branch.equals("empty")) {
             assertThat(jdbc.queryForList("SELECT role_code,name,enabled,version,created_at,updated_at FROM app_role WHERE role_code=?", role)).isEqualTo(roles);
             assertThat(jdbc.queryForList("SELECT user_id,org_id,role_code,scope_mode,permission_version,version FROM app_user WHERE user_id=?", user)).isEqualTo(users);
+        }
+        var current = configuration(); MigrationLineage.configure(current);
+        current.load().migrate();
+        assertThat(history().subList(0, before.size())).containsExactlyElementsOf(before);
+        if (!branch.equals("empty")) {
+            assertThat(jdbc.queryForList("SELECT role_code,name,enabled,version,created_at,updated_at FROM app_role WHERE role_code=?", role)).isEqualTo(roles);
+            assertThat(jdbc.queryForMap("SELECT user_id,org_id,role_code,scope_mode,scope_org_rule,permission_version,version FROM app_user WHERE user_id=?", user))
+                    .isEqualTo(Map.of("user_id",user,"org_id",org,"role_code",role,"scope_mode","ASSIGNED",
+                            "scope_org_rule","OWN_ORG","permission_version",6L,"version",8));
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM audit_log WHERE action='frontend_own_org_policy_changed' AND object_id=?", Integer.class, user)).isEqualTo(1);
         }
         var again = configuration(); MigrationLineage.configure(again);
         assertThat(again.isOutOfOrder()).isFalse();

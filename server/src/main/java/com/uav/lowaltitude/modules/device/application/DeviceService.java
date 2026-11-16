@@ -342,6 +342,8 @@ public class DeviceService {
         rejectWeatherMutation(mutation);
         if ("weather_sensor".equals(text(requiredDevice(id), "device_type_code")))
             throw bad("WEATHER_REGISTRATION_REQUIRED", "请通过天气传感器档案修改设备");
+        if (DeviceProtocolCodes.EO_VIDEO_ONLY_V1.equals(text(requiredDevice(id), "protocol_code")))
+            throw bad("VIDEO_REGISTRATION_REQUIRED", "请通过光电视频设备档案修改资料，不能更换来源或控制协议");
         validate(mutation);
         requiredDevice(id);
         long now = clock.nowMillis();
@@ -374,6 +376,9 @@ public class DeviceService {
         if (reason == null || reason.trim().length() < 2 || reason.trim().length() > 500)
             throw bad("VALIDATION_ERROR", "reason 长度必须为 2–500 个字符");
         Map<String, Object> device = requiredDevice(id);
+        boolean videoOnly = DeviceProtocolCodes.EO_VIDEO_ONLY_V1.equals(text(device,"protocol_code"));
+        if (videoOnly && !repository.isDedicatedVideoSource(id))
+            throw bad("VIDEO_SOURCE_MISMATCH", "光电视频设备来源不一致，请核对原登记资料");
         if (enabled && "weather_sensor".equals(text(device, "device_type_code")))
             throw bad("PROTOCOL_UNSUPPORTED", "天气传感器协议尚未接入，不能启用");
         // 真实航班接收机靠机身识别码认数据；没填识别码就启用，只会一直「收不到航班信息」。
@@ -387,7 +392,7 @@ public class DeviceService {
         repository.addEvent(UUID.randomUUID().toString(), id, enabled ? "DEVICE_ENABLED" : "DEVICE_DISABLED", "WARN",
                 (enabled ? "设备已启用：" : "设备已停用：") + reason.trim(), now, "mock".equals(properties.getSourceMode()));
         String sourceId = text(device, "source_id");
-        if (sourceId != null && "adsb_receiver".equals(text(device, "device_type_code"))) {
+        if (sourceId != null && (videoOnly || "adsb_receiver".equals(text(device, "device_type_code")))) {
             // 航班接收机的来源只是它自己的影子行（数据走 UDP，不经接入来源适配器），跟着设备一起开关。
             repository.setSourceEnabled(sourceId, enabled, now);
         } else if (sourceId != null) {

@@ -78,6 +78,8 @@ public class IntegrationSourceService {
         AuthUser user = access.requireInterfacesOperate();
         validate(mutation);
         Source before = required(id);
+        if (DeviceProtocolCodes.EO_VIDEO_ONLY_V1.equals(before.protocolCode()))
+            throw bad("VIDEO_REGISTRATION_REQUIRED", "仅视频来源随设备台账维护，不能更换为控制协议");
         if (DeviceProtocolCodes.LINGYUN_MQTT_V8_6.equals(before.protocolCode())
                 || DeviceProtocolCodes.EO_EDGE_MQTT_20250826.equals(before.protocolCode()))
             throw bad("MQTT_REGISTRATION_REQUIRED", "MQTT 接入请在设备登记和 MQTT 连接配置中维护");
@@ -97,6 +99,8 @@ public class IntegrationSourceService {
         if (reason == null || reason.trim().length() < 2 || reason.trim().length() > 500)
             throw bad("VALIDATION_ERROR", "reason 长度必须为 2–500 个字符");
         Source source = required(id);
+        if (DeviceProtocolCodes.EO_VIDEO_ONLY_V1.equals(source.protocolCode()))
+            throw bad("VIDEO_REGISTRATION_REQUIRED", "请通过设备台账启停视频访问");
         if (DeviceProtocolCodes.LINGYUN_MQTT_V8_6.equals(source.protocolCode())
                 || DeviceProtocolCodes.EO_EDGE_MQTT_20250826.equals(source.protocolCode()))
             throw bad("MQTT_REGISTRATION_REQUIRED", "MQTT 接入请在设备登记和 MQTT 连接配置中维护");

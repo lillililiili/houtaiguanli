@@ -58,6 +58,15 @@ public final class MigrationLineage {
             var locations = new ArrayList<>(Arrays.stream(configuration.getLocations())
                     .map(location -> location.getDescriptor())
                     .filter(location -> !location.startsWith("classpath:db/lineage/")).toList());
+            // An independently deployed field build carried this migration. Resolve its exact
+            // original resource only for databases that already applied it, never for new installs.
+            Applied fieldEo = history.get("202610190001");
+            if (fieldEo != null) {
+                if (!fieldEo.success() || fieldEo.checksum() != -507294127
+                        || !fieldEo.script().equals("V202610190001__eo_simulator_retirement.sql"))
+                    throw new IllegalStateException("Unrecognized 20261019 migration history; preserve the database and original scripts (do not repair checksums)");
+                locations.add("classpath:db/lineage/field-eo-retirement");
+            }
             locations.add("classpath:db/lineage/" + (manual ? "manual" : "automatic"));
             if (manual && connection.getMetaData().getDatabaseProductName().equals("PostgreSQL"))
                 locations.add("classpath:db/lineage/manual-postgresql");
@@ -140,7 +149,7 @@ public final class MigrationLineage {
         String qualified = quote(schema, quote) + "." + quote(table, quote);
         try (var statement = connection.createStatement();
              var result = statement.executeQuery("SELECT version,script,checksum,success FROM " + qualified
-                     + " WHERE version IN ('202610160001','202610160002','202610160003','202610169001',"
+                    + " WHERE version IN ('202610160001','202610160002','202610160003','202610169001','202610190001',"
                      + "'202610200001','202610200002','202610200003','202610200004','202610200005','202610200006',"
                      + "'202610200007','202610210001','202610260001')")) {
             while (result.next()) {

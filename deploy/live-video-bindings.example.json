@@ -1,0 +1,11 @@
+[
+  {
+    "device_id": "REPLACE_WITH_REGISTERED_DEVICE_ID",
+    "source_id": "REPLACE_WITH_CURRENT_SOURCE_ID",
+    "external_device_id": "REPLACE_WITH_CATALOG_EXTERNAL_DEVICE_ID",
+    "owner_org_id": "REPLACE_WITH_CURRENT_OWNER_ORG_ID",
+    "district_id": "REPLACE_WITH_CURRENT_DISTRICT_ID",
+    "raw_stream_id": "fca2f589-ea30-4cbe-bdd1-ec9485fd9da2",
+    "ai_stream_id": "9e73417a-25dd-4416-ad59-1562373128c7"
+  }
+]

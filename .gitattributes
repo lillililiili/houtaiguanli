@@ -1,2 +1,5 @@
 # Preserve the PDF evidence fixture as binary, including its xref spacing.
 server/src/test/resources/evidence/*.pdf binary
+# Preserve the original bytes recovered from the field deployment's migration history.
+server/src/main/resources/db/lineage/field-eo-retirement/*.sql text eol=lf
+server/src/test/resources/field-eo-original/*.sql text eol=lf

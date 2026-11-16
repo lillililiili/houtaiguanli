@@ -9,7 +9,7 @@ vi.mock('vue-router', () => ({ useRoute: () => ({ query: {} }) }));
 const permissions = vi.hoisted(() => ({ operate: true, connections: true, editConnections: true, user: null }));
 vi.mock('@/stores/auth.js', () => ({ useAuthStore: () => ({ get user() { return permissions.user; }, hasMenu: () => false, hasPermission: code => code === 'interfaces.op' ? permissions.connections && permissions.editConnections : code === 'interfaces.read' ? permissions.connections : code !== 'devices.op' || permissions.operate }) }));
 vi.mock('@/api/devices.js', () => ({
-  deviceApi: { list: vi.fn(), options: vi.fn(), onboardingOptions: vi.fn(), overview: vi.fn(), catalogOverview: vi.fn(), detail: vi.fn(), protocolStatus: vi.fn(), onboard: vi.fn(), update: vi.fn() },
+  deviceApi: { list: vi.fn(), options: vi.fn(), onboardingOptions: vi.fn(), overview: vi.fn(), catalogOverview: vi.fn(), detail: vi.fn(), protocolStatus: vi.fn(), onboard: vi.fn(), update: vi.fn(), createLiveVideo: vi.fn(), updateLiveVideo: vi.fn() },
   integrationApi: { protocols: vi.fn() },
   mqttApi: { options: vi.fn(), scopes: vi.fn(), list: vi.fn(), create: vi.fn(), update: vi.fn(), setEnabled: vi.fn() }
 }));
@@ -41,8 +41,9 @@ beforeEach(() => {
   deviceApi.onboardingOptions.mockResolvedValue({ manual_radar_simulation_allowed: true });
   deviceApi.detail.mockResolvedValue({ device: { device_id: 'new-1', version: 1 } });
   deviceApi.onboard.mockResolvedValue({ device: { device_id: 'new-1' } });
+  deviceApi.createLiveVideo.mockResolvedValue({ device: { device_id: 'video-1' } });
   integrationApi.protocols.mockResolvedValue([
-    ['LINGYUN_MQTT_V8_6', 'MQTT'], ['RADAR_TCP_V3_0_0', '雷达 TCP'], ['EO_EDGE_MQTT_20250826', '光电 MQTT'], ['COUNTERMEASURE_TCP_4CH_V2_0', '四通道 TCP']
+    ['LINGYUN_MQTT_V8_6', 'MQTT'], ['RADAR_TCP_V3_0_0', '雷达 TCP'], ['EO_EDGE_MQTT_20250826', '光电 MQTT'], ['COUNTERMEASURE_TCP_4CH_V2_0', '四通道 TCP'], ['EO_VIDEO_ONLY_V1', '真实光电（仅视频）']
   ].map(([protocol_code, name]) => ({ protocol_code, name, version: '1' })));
   mqttApi.options.mockResolvedValue([{ broker_id: 'b1', name: '东区连接', source_mode: 'live', owner_org_id: 'org1', district_id: 'd1', enabled: true }]);
   mqttApi.scopes.mockResolvedValue([{ org_id: 'org1', org_name: '单位', district_id: 'd1', district_name: '东区' }]);
@@ -93,7 +94,7 @@ it('统一入口，选择类型前不显示 TCP 参数，切换后只显示相�
   await click('接入设备'); expect(dialog().textContent).not.toContain('设备地址');
   await click('雷达'); expect(dialog().textContent).toContain('设备地址');
   await fill('设备名称', '保留名称'); await fill('设备地址', '192.0.2.20');
-  await click('光电设备'); expect(dialog().textContent).not.toContain('设备地址'); expect(dialog().textContent).toContain('此类型沿用现有演示配置');
+  await click('光电设备'); expect(dialog().textContent).not.toContain('设备地址'); expect(dialog().textContent).toContain('真实光电（仅视频）');
   await click('天气传感器'); expect(dialog().textContent).toContain('协议待确认'); expect(dialog().textContent).not.toContain('边缘中心 ID');
   expect([...dialog().querySelectorAll('input')].some(el => el.value === '保留名称')).toBe(true);
   await click('雷达'); expect([...dialog().querySelectorAll('input')].some(el => el.value === '192.0.2.20')).toBe(false);
@@ -114,7 +115,29 @@ it('天气传感器提交档案接口，不调用普通设备接入', async () =
   expect(weatherSensorsApi.create).toHaveBeenCalledWith(expect.objectContaining({ device_no: 'WX-002', name: '气象站', owner_org_id: 'org1', district_id: 'd1' }));
   expect(deviceApi.onboard).not.toHaveBeenCalled();
 });
-it.each(['光电设备', '5G-A', 'TDOA'])('%s 沿用演示环境，不手动登记或新增 MQTT 连接', async type => {
+it('真实光电只提交设备档案和归属，不提交控制连接或猜测位置', async () => {
+  await mount(); await click('接入设备'); await click('光电设备');
+  await fill('设备编号', 'FIELD-EO'); await fill('设备名称', '现场视频');
+  await choose('所属单位 / 区域', '单位 / 东区');
+  expect(dialog().textContent).not.toContain('设备地址');
+  expect(dialog().textContent).not.toContain('边缘中心 ID');
+  expect(dialog().textContent).not.toContain('安装经度');
+  await click('保存接入配置');
+  expect(deviceApi.createLiveVideo).toHaveBeenCalledWith({ device_no: 'FIELD-EO', name: '现场视频',
+    vendor: null, model: null, address: null, owner_org_id: 'org1', district_id: 'd1', version: null }, expect.any(String));
+  expect(deviceApi.onboard).not.toHaveBeenCalled();
+  expect(mqttApi.options).not.toHaveBeenCalled();
+});
+
+it('单位后台清楚说明仅视频登记需平台管理员且不提交', async () => {
+  permissions.user = { user_type: 'FRONTEND', management_context: { mode: 'UNIT', org_id: 'org1' } };
+  await mount(); await click('接入设备'); await click('光电设备');
+  expect(dialog().textContent).toContain('登记和资料维护由平台管理员办理');
+  expect(button('保存接入配置').disabled).toBe(true);
+  expect(deviceApi.createLiveVideo).not.toHaveBeenCalled();
+});
+
+it.each(['5G-A', 'TDOA'])('%s 沿用演示环境，不手动登记或新增 MQTT 连接', async type => {
   await mount(); await click('接入设备'); await click(type);
   expect(dialog().textContent).toContain('此类型沿用现有演示配置');
   expect(dialog().textContent).toContain('若缺少模拟设备或上报，请检查演示环境');

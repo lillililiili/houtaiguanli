@@ -29,17 +29,26 @@ public class DeviceVideoService {
     private final AppClock clock;
     private final TargetReadService targets;
     private final VideoDetectionAssociationService associations;
+    private final LiveDeviceVideoService liveVideo;
     public DeviceVideoService(DeviceAccessPolicy access,DeviceRepository devices,EoEdgeRepository edges,
             TargetVideoService tracking,VideoStreamRegistry streams,VideoMediaClient media,AppClock clock,
-            TargetReadService targets,VideoDetectionAssociationService associations) {
+            TargetReadService targets,VideoDetectionAssociationService associations,LiveDeviceVideoService liveVideo) {
         this.access=access;this.devices=devices;this.edges=edges;this.tracking=tracking;this.streams=streams;
         this.media=media;this.clock=clock;this.targets=targets;this.associations=associations;
+        this.liveVideo=liveVideo;
     }
     public Video video(String deviceId) {
         return video(deviceId,true);
     }
+    public Video video(String deviceId,String streamKind) {
+        var device=authorize(deviceId);
+        if("live".equals(text(device,"source_mode")))return liveVideo.video(device,streamKind);
+        if(streamKind!=null)throw new ApiException(HttpStatus.BAD_REQUEST,"VIDEO_KIND_INVALID","当前设备不支持手动选择真实视频通道");
+        return video(deviceId,true);
+    }
     private Video video(String deviceId,boolean includeMetadata) {
         var device=authorize(deviceId);String mode=text(device,"source_mode");
+        if("live".equals(mode))return liveVideo.video(device,null);
         var binding=edges.binding(deviceId,false);
         boolean simulated=Boolean.TRUE.equals(device.get("simulated"));
         boolean qaDevice=simulated && ("mock".equals(mode) || "replay".equals(mode));
@@ -103,6 +112,8 @@ public class DeviceVideoService {
     }
     public byte[] resource(String deviceId,String streamId,String resource,String session) {
         VideoMediaClient.validateResource(resource);VideoMediaClient.validateSession(session);
+        var device=authorize(deviceId);
+        if("live".equals(text(device,"source_mode")))return liveVideo.resource(device,streamId,resource,session);
         Video current=video(deviceId,false);
         if(!Objects.equals(streamId,current.streamId()))throw new ApiException(HttpStatus.NOT_FOUND,"VIDEO_STREAM_NOT_CURRENT","当前设备没有该视频流");
         var stream="AI".equals(current.streamKind())?streams.find(current.taskId()):streams.findRaw(deviceId);

@@ -1,0 +1,43 @@
+# Example for MediaMTX 1.21.1, running natively on the backend host.
+# This file deliberately denies every client until private credentials are configured.
+# Do not overwrite an existing QA/live instance; merge verified paths into its config.
+logLevel: info
+rtsp: true
+rtspAddress: 127.0.0.1:8554
+rtspTransports: [tcp]
+rtmp: false
+webrtc: false
+srt: false
+moq: false
+hls: true
+hlsAddress: 127.0.0.1:8888
+hlsVariant: fmp4
+hlsAlwaysRemux: true
+hlsSegmentDuration: 1s
+hlsSegmentCount: 7
+api: true
+apiAddress: 127.0.0.1:9997
+authMethod: internal
+authInternalUsers: []
+# In the private deployment copy, add one backend-only user with a unique secret:
+# - user: platform-live-reader
+#   pass: <secret, kept outside source control>
+#   ips: [127.0.0.1]
+#   permissions:
+#   - action: api
+#   - action: read
+#     path: live/fca2f589-ea30-4cbe-bdd1-ec9485fd9da2
+#   - action: read
+#     path: live/9e73417a-25dd-4416-ad59-1562373128c7
+paths:
+  live/fca2f589-ea30-4cbe-bdd1-ec9485fd9da2:
+    # Documentation-only IP. Replace with the confirmed raw feed in the private copy.
+    source: rtsp://192.0.2.1:554/channel=0.stream=0
+    rtspTransport: tcp
+    sourceOnDemand: false
+    alwaysAvailable: false
+  live/9e73417a-25dd-4416-ad59-1562373128c7:
+    source: rtsp://192.0.2.1:554/channel=0.stream=1
+    rtspTransport: tcp
+    sourceOnDemand: false
+    alwaysAvailable: false

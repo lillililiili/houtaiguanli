@@ -13,7 +13,8 @@ import com.uav.lowaltitude.platform.api.ApiResponse;
 public class DeviceVideoController {
     private final DeviceVideoService service;
     public DeviceVideoController(DeviceVideoService service){this.service=service;}
-    @GetMapping public ApiResponse<DeviceVideoService.Video> video(@PathVariable String deviceId){return ApiResponse.ok(service.video(deviceId));}
+    @GetMapping public ApiResponse<DeviceVideoService.Video> video(@PathVariable String deviceId,
+            @RequestParam(value="stream_kind",required=false) String streamKind){return ApiResponse.ok(service.video(deviceId,streamKind));}
     @GetMapping("/streams/{streamId}/{resource}")
     public ResponseEntity<byte[]> resource(@PathVariable String deviceId,@PathVariable String streamId,
             @PathVariable String resource,@RequestParam MultiValueMap<String,String> query) {

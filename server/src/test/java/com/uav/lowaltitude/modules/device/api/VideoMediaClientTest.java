@@ -13,6 +13,15 @@ import com.uav.lowaltitude.modules.device.infrastructure.VideoMediaClient;
 class VideoMediaClientTest {
     private static final String PATH="qa/00000000-0000-0000-0000-000000000001";
     private static final String SESSION="00000000-0000-0000-0000-000000000002";
+    @Test void liveMediaUsesTheSameAuthenticatedProxyWithoutAllowingArbitraryPaths() throws Exception {
+        try(var server=new MediaStub(false)) {
+            var media=new VideoMediaClient(new ObjectMapper(),server.origin(),server.origin());
+            assertThat(new String(media.resource("live/00000000-0000-0000-0000-000000000004","safe.m3u8"),StandardCharsets.UTF_8))
+                    .startsWith("#EXTM3U");
+            for(String path:new String[]{"live/../qa", "live/http://camera", "http://camera/live", "live/not-a-uuid"})
+                assertThatThrownBy(()->media.resource(path,"index.m3u8")).hasMessageContaining("视频流标识无效");
+        }
+    }
     @Test void initialManifestUsesFixedInternalCookieBootstrapWithoutRedirects() throws Exception {
         try(var server=new MediaStub(true,true)) {
             var media=new VideoMediaClient(new ObjectMapper(),server.origin(),server.origin());
