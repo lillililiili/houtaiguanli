@@ -1,0 +1,69 @@
+{
+  "project": "低空平台",
+  "checks": [
+    {
+      "id": "JUNIT-FULL",
+      "label": "后端主套件",
+      "source": "junit"
+    },
+    {
+      "id": "JUNIT-TARGET",
+      "label": "目标读取专库套件",
+      "source": "junit"
+    },
+    {
+      "id": "JUNIT-ADVISORY",
+      "label": "独立业务专库套件",
+      "source": "junit"
+    },
+    {
+      "id": "R22",
+      "label": "上报时间与跨单排序",
+      "source": "regression"
+    },
+    {
+      "id": "R25",
+      "label": "详情定位、换记录、刷新和返回",
+      "source": "regression"
+    },
+    {
+      "id": "MANUAL-HTML",
+      "label": "指定版本原入口与目标数据人工回读",
+      "source": "manual",
+      "artifacts": {
+        "page": "html"
+      }
+    },
+    {
+      "id": "MANUAL-DOWNLOAD",
+      "label": "同版本从页面下载并核对文件",
+      "source": "manual",
+      "artifacts": {
+        "download": "pdf"
+      }
+    }
+  ],
+  "chains": [
+    {
+      "id": "candidate",
+      "label": "候选版本证据完整度",
+      "checks": [
+        "JUNIT-FULL",
+        "JUNIT-TARGET",
+        "JUNIT-ADVISORY",
+        "R22",
+        "R25",
+        "MANUAL-HTML",
+        "MANUAL-DOWNLOAD"
+      ]
+    },
+    {
+      "id": "export",
+      "label": "原入口至 PDF 下载回读",
+      "checks": [
+        "MANUAL-HTML",
+        "MANUAL-DOWNLOAD"
+      ]
+    }
+  ]
+}
