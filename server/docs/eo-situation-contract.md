@@ -4,7 +4,7 @@
 
 每项包含 `device_id/observed_at/valid_until/status/reason/azimuth_deg/elevation_deg/horizontal_fov_deg/vertical_fov_deg/task_id/target_id/tracking_state/simulated/source_mode`。`status` 为 `READY` 或 `UNKNOWN`，只描述姿态数据可用性。`tracking_state` 为 `IDLE/TURNING/TRACKING/LOST/UNKNOWN/STOPPED`；只有同设备当前任务的新鲜实际跟踪上报才能显示 `TRACKING`。排队、指令成功、转动、心跳和视频就绪均不能单独证明已捕获目标。
 
-协议 `cameraStatus` 增量字段要求 `angleReference=TRUE_NORTH`、`angleUnit=DEG`、布尔 `calibrated=true`；`panOrientAngle` 为 `[0,360)`、`tiltOrientAngle` 为 `[-90,90]`、`hfov/vfov` 为 `(0,180]`。缺失、无效、未来或过期时角度均为空，返回明确原因；默认相机实况时效30秒，可由 `app.eo-edge.camera-max-age-millis` 配置。收到有效来源消息后，平台覆盖内部 `platformObservedAt/platformTaskId/platformEvent`，不信任发送端自填的同名字段。模拟标识取设备登记事实。
+平台要求 `cameraStatus` 明确提供 `angleReference=TRUE_NORTH`、`angleUnit=DEG` 和布尔 `calibrated=true`。协议 C（20250826）第 2.2 节的 `panOrientAngle` 可为 `[-180,180]`，同时兼容原有的 `[0,360)`。仅在读取时将合法负角转换到 `[0,360)`，如 −90° 显示为 270°，不改写上报值。未确认基准、单位或校准时不推定朝向。`tiltOrientAngle` 为 `[-90,90]`，`hfov/vfov` 为 `(0,180]`。缺失、无效、未来或过期时角度均为空，返回明确原因。默认相机实况时效 30 秒，可由 `app.eo-edge.camera-max-age-millis` 配置。收到有效来源消息后，平台覆盖内部 `platformObservedAt/platformTaskId/platformEvent`，不信任发送端自填的同名字段。模拟标识取设备登记事实。
 
 BeginTracking 可上报 `TURNING` 且 `workState=0`；此时接收任务进度，但不刷新跟踪事实。`TRACKING` 且 `workState=1` 才刷新当前任务跟踪事实。显式 LOST/UNKNOWN/STOPPED 不允许沿用旧AI观测；未提供扩展的既有设备继续遵循既有协议 `workState` 契约。来源、设备、任务和时间校验保留，乱序状态不能覆盖新状态。
 

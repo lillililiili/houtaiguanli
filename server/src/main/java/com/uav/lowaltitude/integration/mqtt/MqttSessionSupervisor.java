@@ -86,11 +86,13 @@ public class MqttSessionSupervisor {
         Session session=sessions.computeIfAbsent(id,ignored -> new Session());
         if(session.version!=broker.version()) {
             close(session); session.version=broker.version(); session.retryAt=0; session.failures=0;
+            session.pendingStatusCleanup.clear();
         }
         if(clock.nowMillis()<session.retryAt) return;
         try {
             if(session.client==null || !session.client.isConnected()) {
                 close(session);
+                if (eoEdges != null) eoEdges.subscribed(id, false);
                 repository.connection(id,owner,"CONNECTING",null,clock.nowMillis());
                 connect(broker,session);
             }
@@ -152,6 +154,8 @@ public class MqttSessionSupervisor {
     }
     private void refreshSubscriptions(Broker broker,Session session) throws MqttException {
         Set<String> desired=new HashSet<>(),disabled=new HashSet<>();
+        Set<String> statusOnly = new HashSet<>();
+        Map<String, String> edgeTopics = new HashMap<>();
         var bindings=repository.bindings(broker.brokerId());
         for(var b:bindings) {
             Set<String> target=b.enabled()?desired:disabled;
@@ -159,24 +163,96 @@ public class MqttSessionSupervisor {
             target.add(b.controlRespTopic());
         }
         if (eoEdges != null) {
-            for (String topic : eoEdges.reportingTopics(broker.brokerId())) desired.add(topic);
-            for (var b : eoEdges.bindings(broker.brokerId()))
-                if (!b.enabled()) disabled.add(b.reportingTopic());
+            desired.addAll(eoEdges.reportingTopics(broker.brokerId()));
+            statusOnly.addAll(eoEdges.videoStatus().topics(broker.brokerId()));
+            statusOnly.removeAll(desired); // A topic needed by an existing protocol remains mandatory.
+            desired.addAll(statusOnly);
+            disabled.addAll(eoEdges.videoStatus().inactiveTopics(broker.brokerId()));
+            for (var b : eoEdges.bindings(broker.brokerId())) {
+                if (b.enabled()) edgeTopics.put(b.opsDeviceId(), b.reportingTopic());
+                else {
+                    edgeTopics.put(b.opsDeviceId(), null);
+                    disabled.add(b.reportingTopic());
+                }
+            }
         }
-        if(session.topics!=null && desired.equals(session.topics)) return;
+        disabled.removeAll(desired);
+        // A failed UNSUBACK may leave a QoS 0 subscription in the persistent broker session.
+        // A topic now needed by an existing protocol is instead explicitly re-requested at QoS 1.
+        session.pendingStatusCleanup.retainAll(statusOnly);
+        clearDowngraded(session);
+        long now = clock.nowMillis();
+        session.retryStatusAfter.entrySet().removeIf(e -> !statusOnly.contains(e.getKey()) || e.getValue() <= now);
+        desired.removeAll(session.retryStatusAfter.keySet());
+        if(session.topics!=null && desired.equals(session.topics)) {
+            syncEdgeMembers(session, edgeTopics, desired);
+            if (eoEdges != null) {
+                eoEdges.videoStatus().syncGranted(broker.brokerId(), desired);
+                // A binding created and removed between refreshes never entered this session.
+                if (!disabled.isEmpty()) eoEdges.videoStatus().released(broker.brokerId(), disabled);
+            }
+            return;
+        }
         // Include disabled bindings after restarts: persistent broker sessions can retain old subscriptions.
         if(session.topics!=null) for(String topic:session.topics) if(!desired.contains(topic)) disabled.add(topic);
-        if(!disabled.isEmpty()) session.client.unsubscribe(disabled.toArray(String[]::new)).waitForCompletion(5000);
-        if(!desired.isEmpty()) {
-            String[] topics=desired.toArray(String[]::new); int[] qos=new int[topics.length]; Arrays.fill(qos,1);
-            IMqttToken subscribed=session.client.subscribe(topics,qos); subscribed.waitForCompletion(5000);
-            if(Arrays.stream(subscribed.getGrantedQos()).anyMatch(granted -> granted!=1)) throw new MqttException(MqttException.REASON_CODE_SUBSCRIBE_FAILED);
+        if(!disabled.isEmpty()) {
+            session.client.unsubscribe(disabled.toArray(String[]::new)).waitForCompletion(5000);
+            if (eoEdges != null) eoEdges.videoStatus().released(broker.brokerId(), disabled);
         }
+        subscribeMissing(session, desired, statusOnly, now);
         for(var b:bindings) repository.subscribed(b.opsDeviceId(),b.enabled());
-        if (eoEdges != null)
-            for (var b : eoEdges.bindings(broker.brokerId()))
-                eoEdges.subscribedDevice(b.opsDeviceId(), b.enabled() && desired.contains(b.reportingTopic()));
+        syncEdgeMembers(session, edgeTopics, desired);
+        if (eoEdges != null) eoEdges.videoStatus().syncGranted(broker.brokerId(), desired);
         session.topics=desired;
+    }
+
+    // An edge may acquire or lose devices without changing its shared reporting topic.
+    private void syncEdgeMembers(Session session, Map<String, String> members, Set<String> granted) {
+        session.edgeAccepted.keySet().retainAll(members.keySet());
+        members.forEach((id, topic) -> {
+            boolean active = topic != null && granted.contains(topic);
+            if (!Boolean.valueOf(active).equals(session.edgeAccepted.get(id))) {
+                eoEdges.subscribedDevice(id, active);
+                session.edgeAccepted.put(id, active);
+            }
+        });
+    }
+
+    private void clearDowngraded(Session session) throws MqttException {
+        if (session.pendingStatusCleanup.isEmpty()) return;
+        session.client.unsubscribe(session.pendingStatusCleanup.toArray(String[]::new)).waitForCompletion(5000);
+        session.pendingStatusCleanup.clear();
+    }
+
+    /** Retain only confirmed QoS 1 topics. Never infer success from a missing or ambiguous grant. */
+    private void subscribeMissing(Session session, Set<String> desired, Set<String> statusOnly, long now) throws MqttException {
+        Set<String> missing = new HashSet<>(desired);
+        if (session.topics != null) missing.removeAll(session.topics);
+        if (missing.isEmpty()) return;
+        String[] topics = missing.toArray(String[]::new);
+        int[] qos = new int[topics.length];
+        Arrays.fill(qos, 1);
+        IMqttToken subscription = session.client.subscribe(topics, qos);
+        subscription.waitForCompletion(5000);
+        int[] grants = subscription.getGrantedQos();
+        if (grants == null || grants.length != topics.length)
+            throw new MqttException(MqttException.REASON_CODE_SUBSCRIBE_FAILED);
+        boolean mustDisconnect = false;
+        for (int i = 0; i < topics.length; i++) {
+            if (grants[i] == 1) continue;
+            if (!statusOnly.contains(topics[i]) || (grants[i] != 128 && grants[i] != 0)) {
+                mustDisconnect = true;
+                continue;
+            }
+            if (grants[i] == 0) session.pendingStatusCleanup.add(topics[i]);
+            desired.remove(topics[i]);
+        }
+        // Broker sessions persist. Clear every downgraded read-only subscription even on fatal batches.
+        clearDowngraded(session);
+        if (mustDisconnect || desired.isEmpty())
+            throw new MqttException(MqttException.REASON_CODE_SUBSCRIBE_FAILED);
+        missing.removeAll(desired);
+        for (String topic : missing) session.retryStatusAfter.put(topic, now + 60_000);
     }
     /**
      * Deliberately not synchronized with reconcile: command dispatchers publish while holding device row locks, and
@@ -197,6 +273,8 @@ public class MqttSessionSupervisor {
     private void close(Session session) {
         if(session==null) return;
         MqttAsyncClient client=session.client; session.client=null; session.topics=null;
+        session.retryStatusAfter.clear();
+        session.edgeAccepted.clear();
         if(client==null) return;
         try { client.disconnectForcibly(0,1000,false); } catch(Exception ignored) { }
         try { client.close(true); } catch(Exception ignored) { }
@@ -213,6 +291,9 @@ public class MqttSessionSupervisor {
     private static final class Session {
         volatile MqttAsyncClient client;
         Set<String> topics;
+        final Map<String, Long> retryStatusAfter = new HashMap<>();
+        final Map<String, Boolean> edgeAccepted = new HashMap<>();
+        final Set<String> pendingStatusCleanup = new HashSet<>();
         long version=-1,retryAt;
         int failures;
     }

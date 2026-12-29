@@ -54,6 +54,77 @@ beforeEach(() => {
 afterEach(() => { app?.unmount(); host?.remove(); vi.useRealTimers(); vi.resetAllMocks(); realtime.subscriptions.length = 0; });
 
 describe('实时监测设备状态', () => {
+  const videoDevice = { ...devices[0], channel: '仅视频', device_type_code: 'eo', protocol_code: 'EO_VIDEO_ONLY_V1',
+    simulated: false, source_mode: 'live', connectivity: 'UNKNOWN', health_code: 'UNKNOWN', last_heartbeat_at: null };
+  const videoState = { device_id: 'A', simulated: false, connectivity: 'UNKNOWN', health_code: 'UNKNOWN',
+    observed_at: 1000, received_at: 1100, last_heartbeat_at: null, metrics: [] };
+  const stateLabels = () => [...host.querySelectorAll('.state-hero strong')].map(el => el.textContent);
+  it('协议 C 已绑定时区分等待订阅、等待心跳、在线及心跳超时，不把心跳当成健康上报', async () => {
+    const bound = { ...videoDevice, eo_status_bound: true, eo_status_subscribed: false };
+    deviceApi.tree.mockResolvedValue({ items: [bound] });
+    deviceApi.state.mockResolvedValue(videoState);
+    await mount();
+    expect(stateLabels()).toEqual(['等待订阅', '健康未接入', '未记录']);
+    expect(host.textContent).toContain('协议 C 已绑定');
+    deviceApi.tree.mockResolvedValue({ items: [{ ...bound, eo_status_subscribed: true }] });
+    await signal();
+    expect(host.querySelector('.device-tree-item.active .device-tree-status').textContent).toBe('等待心跳');
+    expect(host.textContent).toContain('协议 C 已订阅');
+    expect(stateLabels()).toEqual(['等待心跳', '健康未接入', '未记录']);
+    deviceApi.state.mockResolvedValue({ ...videoState, connectivity: 'ONLINE', last_heartbeat_at: 1000 });
+    await signal();
+    expect(stateLabels().slice(0, 2)).toEqual(['在线', '健康未接入']);
+    deviceApi.state.mockResolvedValue({ ...videoState, connectivity: 'OFFLINE', last_heartbeat_at: 1000 });
+    await signal();
+    expect(stateLabels().slice(0, 2)).toEqual(['心跳超时', '健康未接入']);
+    deviceApi.tree.mockResolvedValue({ items: [bound] });
+    deviceApi.state.mockResolvedValue({ ...videoState, connectivity: 'UNKNOWN', last_heartbeat_at: 1000 });
+    await signal();
+    expect(stateLabels().slice(0, 2)).toEqual(['等待订阅', '健康未接入']);
+  });
+
+  it('仅视频光电在设备树和详情说明心跳与健康未接入，保留未知统计、实报时间与离线提示', async () => {
+    deviceApi.overview.mockResolvedValue({ total: 1, unknown: 1 });
+    deviceApi.tree.mockResolvedValue({ items: [videoDevice] });
+    deviceApi.state.mockResolvedValue(videoState);
+    await mount();
+    expect(host.querySelector('.device-tree-item.active .device-tree-status').textContent).toBe('心跳未接入');
+    expect(stateLabels()).toEqual(['心跳未接入', '健康未接入', '未记录']);
+    expect(host.querySelector('.operation-metric.tone-purple').textContent).toContain('状态未知1');
+    expect(deviceApi.state).toHaveBeenCalledTimes(1);
+    expect(deviceApi.targets).not.toHaveBeenCalled();
+
+    const heartbeat = 1760000000000;
+    deviceApi.state.mockResolvedValue({ ...videoState, last_heartbeat_at: heartbeat, health_code: 'GOOD' });
+    await signal();
+    expect(stateLabels()).toEqual(['未知', '良好', new Date(heartbeat).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })]);
+    deviceApi.tree.mockResolvedValue({ items: [{ ...videoDevice, connectivity: 'OFFLINE' }] });
+    deviceApi.state.mockResolvedValue({ ...videoState, connectivity: 'OFFLINE', health_code: 'BAD' });
+    await signal();
+    expect(host.querySelector('.device-tree-item.active .device-tree-status').textContent).toBe('离线');
+    expect(stateLabels()).toEqual(['离线', '异常', '未记录']);
+    expect(host.textContent).toContain('设备当前离线');
+  });
+
+  it.each([
+    ['设备不同', {}, { device_id: 'B' }, '心跳未接入'],
+    ['状态无设备编号', {}, { device_id: undefined }, '心跳未接入'],
+    ['状态未声明模拟标识', {}, { simulated: undefined }, '心跳未接入'],
+    ['状态模拟标识冲突', {}, { simulated: true }, '心跳未接入'],
+    ['模拟设备', { simulated: true }, { simulated: true }, '未知'],
+    ['来源未知', { source_mode: undefined }, {}, '未知'],
+    ['回放', { source_mode: 'replay' }, {}, '未知'],
+    ['设备协议缺失', { protocol_code: undefined }, { protocol_code: 'EO_VIDEO_ONLY_V1' }, '未知'],
+    ['光电状态协议', { protocol_code: 'EO_EDGE_MQTT_20250826' }, {}, '未知'],
+    ['其他设备', { device_type_code: 'adsb_receiver' }, {}, '未知']
+  ])('监测详情仅按同设备的明确真实视频身份解释未知状态：%s', async (_, row, state, tag) => {
+    deviceApi.tree.mockResolvedValue({ items: [{ ...videoDevice, ...row }] });
+    deviceApi.state.mockResolvedValue({ ...videoState, ...state });
+    await mount();
+    expect(host.querySelector('.device-tree-item.active .device-tree-status').textContent).toBe(tag);
+    expect(stateLabels()).toEqual(['未知', '未知', '未记录']);
+  });
+
   it('单位实时监测不读取业务目标，也不因设备管理操作权限显示光电控制', async () => {
     deviceApi.tree.mockResolvedValue({ items: [{ ...devices[0], protocol_code: 'RADAR_TCP_V3_0_0' }] });
     deviceApi.protocolStatus.mockResolvedValue({ protocol_code: 'EO_EDGE_MQTT_20250826', details: { open_task: { task_id: 'eo-active', status: 'OPEN', target_id: 'target-local' } } });

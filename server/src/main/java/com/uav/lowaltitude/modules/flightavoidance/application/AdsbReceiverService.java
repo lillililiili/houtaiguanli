@@ -17,10 +17,12 @@ import com.uav.lowaltitude.modules.flightavoidance.api.FlightAvoidanceDtos.*;
 import com.uav.lowaltitude.modules.flightavoidance.domain.FlightCheck;
 import com.uav.lowaltitude.modules.flightavoidance.infrastructure.AdsbReceiverRepository;
 import com.uav.lowaltitude.modules.flightavoidance.infrastructure.FlightAvoidanceRepository;
+import com.uav.lowaltitude.modules.flightavoidance.infrastructure.PingStationPosition;
 import com.uav.lowaltitude.modules.identity.application.AccessService;
 import com.uav.lowaltitude.platform.api.ApiException;
 import com.uav.lowaltitude.platform.audit.AuditService;
 import com.uav.lowaltitude.platform.config.SimulationPolicy;
+import com.uav.lowaltitude.platform.geo.Wgs84Coordinates;
 import com.uav.lowaltitude.platform.security.AuthContext;
 import com.uav.lowaltitude.platform.time.AppClock;
 
@@ -60,6 +62,7 @@ public class AdsbReceiverService {
     @Transactional
     public ReceiverProfile create(ReceiverInput input) {
         var actor = permissions.requireDevicesOperate();
+        requireAutomaticPosition(input);
         access.requireTuple(input.ownerOrgId().trim(), input.districtId().trim());
         if (!receivers.activeScope(input.ownerOrgId().trim(), input.districtId().trim())) throw bad("单位或区域已停用");
         String deviceNo = input.deviceNo().trim();
@@ -69,7 +72,7 @@ public class AdsbReceiverService {
         long now = clock.nowMillis();
         try {
             receivers.insert(id, deviceNo, input.name().trim(), clean(input.vendor()), clean(input.model()), clean(input.address()),
-                    input.ownerOrgId().trim(), input.districtId().trim(), coordinate(input.longitude()), coordinate(input.latitude()),
+                    input.ownerOrgId().trim(), input.districtId().trim(), null, null,
                     input.receiveRangeKm(), stationGuid, false, now);
         } catch (DataIntegrityViolationException e) {
             throw new ApiException(HttpStatus.CONFLICT, "DEVICE_NO_CONFLICT", "设备编号已存在，请检查设备台账");
@@ -83,13 +86,14 @@ public class AdsbReceiverService {
     public ReceiverProfile update(String id, ReceiverInput input) {
         var actor = permissions.requireDevicesOperate();
         ReceiverProfile before = visible(id);
+        requireAutomaticPosition(input);
         if (input.version() == null) throw bad("版本必填");
         if (!before.deviceNo().equals(input.deviceNo().trim()) || !before.ownerOrgId().equals(input.ownerOrgId().trim())
                 || !before.districtId().equals(input.districtId().trim()))
             throw bad("设备编号和所属范围不可在此修改");
         String stationGuid = requireFreeStationGuid(input.stationGuid(), id);
         if (receivers.update(id, input.name().trim(), clean(input.vendor()), clean(input.model()), clean(input.address()),
-                coordinate(input.longitude()), coordinate(input.latitude()), input.receiveRangeKm(), stationGuid, input.version(),
+                input.receiveRangeKm(), stationGuid, input.version(),
                 clock.nowMillis()) != 1)
             throw new ApiException(HttpStatus.CONFLICT, "VERSION_CONFLICT", "设备已被修改，请重新加载后保存");
         audit.record(actor.userId(), actor.account(), "adsb_receiver_update", "device", id, "更新航班接收机档案", null);
@@ -101,6 +105,12 @@ public class AdsbReceiverService {
     @Transactional
     public ReceiverProfile prepareSimulated(SimulatedReceiverInput input) {
         requireSimulation();
+        try {
+            Wgs84Coordinates.requirePoint(input.longitude(), input.latitude(), input.coordinateSystem());
+        } catch (IllegalArgumentException e) {
+            throw bad(e.getMessage());
+        }
+        if (input.longitude() == null) throw bad("模拟接收机须上报 WGS-84 坐标");
         var actor = AuthContext.require();
         String org = input.ownerOrgId().trim(), district = input.districtId().trim(), deviceNo = input.deviceNo().trim();
         if (!receivers.activeScope(org, district))
@@ -168,6 +178,17 @@ public class AdsbReceiverService {
 
     /* ---- 真实接收机（UDP 推送） ---- */
 
+    /** 与每秒航班事务分离。缺少基准或定位依据不影响原有航班与心跳接收。 */
+    @Transactional
+    public void receiveStationPosition(PingStationPosition position, long now) {
+        if (!position.fresh(now)) return;
+        ReceiverProfile receiver = receivers.findByStationGuid(position.stationGuid());
+        if (receiver == null || receiver.simulated() || receiver.longitude() != null || receiver.latitude() != null) return;
+        if (receivers.fillStationPosition(receiver, position.longitude(), position.latitude(), now))
+            devices.addEvent(UUID.randomUUID().toString(), receiver.deviceId(), "CATALOG_UPDATED", "INFO",
+                    "接收机自动上报安装位置（WGS-84）", now, false);
+    }
+
     /**
      * 一台接收机通过 UDP 送来的一批航班（监听器每秒合并一次，每架只有时间最新的一条）。识别码没登记返回 -1（调用方记为未匹配站点）；
      * 否则只收接收范围内、时间不在将来的，并记下这台接收机最近收到数据的时间。停用的接收机数据也收，启用后立刻可用。
@@ -231,6 +252,10 @@ public class AdsbReceiverService {
         if (row == null || !access.canAccessTuple(row.ownerOrgId(), row.districtId()))
             throw new ApiException(HttpStatus.NOT_FOUND, "DEVICE_NOT_FOUND", "设备不存在或不在授权范围内");
         return row;
+    }
+
+    private static void requireAutomaticPosition(ReceiverInput input) {
+        if (input.longitude() != null || input.latitude() != null) throw bad("接收机位置由设备自动上报");
     }
 
     private static BigDecimal coordinate(BigDecimal value) { return value.setScale(7, RoundingMode.HALF_UP); }

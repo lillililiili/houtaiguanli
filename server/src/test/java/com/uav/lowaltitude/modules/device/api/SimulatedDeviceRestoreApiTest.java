@@ -65,7 +65,7 @@ class SimulatedDeviceRestoreApiTest {
 
     @ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"radar,replay","oe,replay","radar,live","oe,live"})
-    void mqttAndEoHttpRegistrationAndUpdateRequireExplicitWgs84(String type,String sourceMode) throws Exception {
+    void mqttPositionIsAutomaticAndOnlyEoAllowsWgs84RegistrationAndUpdate(String type,String sourceMode) throws Exception {
         Device original=onboard(sourceMode,type);
         var before=jdbc.queryForMap("SELECT longitude,latitude,coordinate_system,version FROM ops_device WHERE device_id=?",original.id());
         for(String declaration:new String[]{"missing",""," ","GCJ02","BD-09","CGCS2000"}) {
@@ -83,6 +83,17 @@ class SimulatedDeviceRestoreApiTest {
         for(String declaration:new String[]{"WGS84","WGS-84"}) {
             Map<String,Object> body=new LinkedHashMap<>(original.registration());
             body.put("longitude",-72.31);body.put("latitude",19.86);body.put("coordinate_system",declaration);body.put("version",version(original));
+            if ("radar".equals(type)) {
+                error(put("/api/v1/devices/"+original.id()).header("Idempotency-Key",UUID.randomUUID().toString())
+                        .contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsString(body)),status().isBadRequest());
+                assertThat(jdbc.queryForMap("SELECT longitude,latitude,coordinate_system,version FROM ops_device WHERE device_id=?",original.id())).isEqualTo(before);
+                String external="auto-"+UUID.randomUUID().toString().substring(0,16);
+                body.put("device_no",external);body.put("external_device_id",external);
+                error(post("/api/v1/devices/onboard").header("Idempotency-Key",UUID.randomUUID().toString())
+                        .contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsString(body)),status().isBadRequest());
+                assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ops_device WHERE device_no=?",Long.class,external)).isZero();
+                continue;
+            }
             data(put("/api/v1/devices/"+original.id()).header("Idempotency-Key",UUID.randomUUID().toString())
                     .contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsString(body)),status().isOk());
             assertThat(jdbc.queryForObject("SELECT coordinate_system FROM ops_device WHERE device_id=?",String.class,original.id())).isEqualTo("WGS-84");

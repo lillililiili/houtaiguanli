@@ -60,13 +60,13 @@ public final class FlightAvoidanceDtos {
     public record ReceiverInput(@NotBlank @Size(max = 64) String deviceNo, @NotBlank @Size(max = 128) String name,
             @Size(max = 128) String vendor, @Size(max = 128) String model, @Size(max = 256) String address,
             @NotBlank @Size(max = 36) String ownerOrgId, @NotBlank @Size(max = 36) String districtId,
-            @NotNull @DecimalMin("-180") @DecimalMax("180") BigDecimal longitude,
-            @NotNull @DecimalMin("-90") @DecimalMax("90") BigDecimal latitude,
+            @Null(message = "接收机位置由设备自动上报") BigDecimal longitude,
+            @Null(message = "接收机位置由设备自动上报") BigDecimal latitude,
             @Min(10) @Max(600) int receiveRangeKm, @Pattern(regexp = "[0-9A-Fa-f]{16}") String stationGuid, @Min(0) Long version) { }
 
     /** stationGuid：接收机的机身识别码；lastDataAt：最近一次收到它的数据的时间。 */
     public record ReceiverProfile(String deviceId, String deviceNo, String name, String vendor, String model, String address,
-            String ownerOrgId, String districtId, BigDecimal longitude, BigDecimal latitude, int receiveRangeKm,
+            String ownerOrgId, String districtId, BigDecimal longitude, BigDecimal latitude, String coordinateSystem, int receiveRangeKm,
             String stationGuid, Long lastDataAt, boolean enabled, boolean simulated, long version) { }
 
     /** 最近通过 UDP 送来数据、但识别码没登记在任何接收机上的站点，登记页用来提示。 */
@@ -80,6 +80,7 @@ public final class FlightAvoidanceDtos {
             @NotBlank @Size(max = 36) String ownerOrgId, @NotBlank @Size(max = 36) String districtId,
             @NotNull @DecimalMin("-180") @DecimalMax("180") BigDecimal longitude,
             @NotNull @DecimalMin("-90") @DecimalMax("90") BigDecimal latitude,
+            @NotBlank String coordinateSystem,
             @Min(10) @Max(600) int receiveRangeKm, @Pattern(regexp = "[0-9A-Fa-f]{16}") String stationGuid) { }
 
     /** 设备模拟器：一批航班位置。空列表表示接收机在线但附近没有航班。 */

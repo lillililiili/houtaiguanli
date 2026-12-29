@@ -30,6 +30,12 @@ public class DeviceRepository {
 
     // One read-time interpretation for detail, filtering, sorting, reports and aggregates.
     // Use the application clock rather than database wall time so every caller shares the freshness contract.
+    private static final String VIDEO_SUBSCRIBED = """
+            EXISTS (SELECT 1 FROM eo_active_video_status active_video
+                JOIN mqtt_session_lease video_lease ON video_lease.broker_id=active_video.broker_id
+                WHERE active_video.ops_device_id=d.device_id AND active_video.subscribed=TRUE
+                AND video_lease.connection_state='CONNECTED' AND video_lease.lease_until>:video_check_at)
+            """;
     private static final String EFFECTIVE_CONNECTIVITY = """
             (CASE WHEN d.simulated=TRUE AND d.source_mode='replay'
                 AND EXISTS(SELECT 1 FROM ops_integration_source weather_source
@@ -39,8 +45,13 @@ public class DeviceRepository {
             WHEN d.device_type_code='adsb_receiver' THEN (CASE WHEN d.enabled=FALSE THEN 'UNKNOWN'
                 WHEN EXISTS(SELECT 1 FROM adsb_receiver adsb WHERE adsb.device_id=d.device_id AND adsb.last_data_at>=:adsb_fresh_after)
                 THEN 'ONLINE' ELSE 'OFFLINE' END)
+            WHEN d.device_type_code='eo' AND EXISTS (SELECT 1 FROM eo_video_status_binding video WHERE video.ops_device_id=d.device_id)
+                THEN CASE WHEN d.enabled=FALSE OR s.last_heartbeat_at IS NULL OR s.last_heartbeat_at>:video_check_at
+                                OR NOT (%s) THEN 'UNKNOWN'
+                    WHEN s.last_heartbeat_at<=:video_cutoff_at THEN 'OFFLINE'
+                    ELSE COALESCE(s.connectivity,'UNKNOWN') END
             ELSE COALESCE(s.connectivity,'UNKNOWN') END)
-            """;
+            """.formatted(VIDEO_SUBSCRIBED);
     private static final String CONNECTIVITY_COUNTS =
             "SUM(CASE WHEN " + EFFECTIVE_CONNECTIVITY + "='ONLINE' THEN 1 ELSE 0 END) AS online, "
             + "SUM(CASE WHEN " + EFFECTIVE_CONNECTIVITY + "='OFFLINE' THEN 1 ELSE 0 END) AS offline, "
@@ -73,7 +84,10 @@ public class DeviceRepository {
                    COALESCE(mqtt_binding.device_id, eo_binding.device_id, tcp_device.device_id) AS fusion_device_id,
                    mqtt_binding.last_sense_at AS sense_received_at, mqtt_binding.last_pt_time AS sense_observed_at,
                    business_scope.owner_org_id,business_scope.district_id,
-                   (mqtt_binding.ops_device_id IS NOT NULL OR eo_binding.ops_device_id IS NOT NULL) AS mqtt_heartbeat
+                   EXISTS (SELECT 1 FROM eo_video_status_binding video WHERE video.ops_device_id=d.device_id) AS eo_status_bound,
+                   %s AS eo_status_subscribed,
+                   (mqtt_binding.ops_device_id IS NOT NULL OR eo_binding.ops_device_id IS NOT NULL
+                       OR EXISTS (SELECT 1 FROM eo_video_status_binding video WHERE video.ops_device_id=d.device_id)) AS mqtt_heartbeat
             FROM ops_device d LEFT JOIN ops_device_state s ON s.device_id = d.device_id
             LEFT JOIN ops_integration_source src ON src.source_id=d.source_id
             LEFT JOIN device_sensing_profile sensing ON sensing.device_id=d.device_id
@@ -81,12 +95,14 @@ public class DeviceRepository {
             LEFT JOIN eo_device_binding eo_binding ON eo_binding.ops_device_id=d.device_id
             LEFT JOIN device tcp_device ON tcp_device.device_id=d.device_id AND src.protocol_code='RADAR_TCP_V3_0_0'
             LEFT JOIN device_business_scope business_scope ON business_scope.ops_device_id=d.device_id
-            """.formatted(EFFECTIVE_CONNECTIVITY);
+            """.formatted(EFFECTIVE_CONNECTIVITY,VIDEO_SUBSCRIBED);
 
     private final JdbcTemplate jdbc;
     private final NamedParameterJdbcTemplate named;
     private final com.uav.lowaltitude.platform.time.AppClock clock;
     private final StatisticsScope statistics;
+    @org.springframework.beans.factory.annotation.Value("${app.eo-edge.heartbeat-timeout-millis:3000}")
+    private long videoHeartbeatTimeout = 3000;
 
     public DeviceRepository(JdbcTemplate jdbc, com.uav.lowaltitude.platform.time.AppClock clock, StatisticsScope statistics) {
         this.jdbc = jdbc;
@@ -97,7 +113,10 @@ public class DeviceRepository {
 
     private Map<String,Object> readParameters() {
         Map<String,Object> params = new HashMap<>();
-        params.put("weather_fresh_after", clock.nowMillis() - 15000);
+        long now = clock.nowMillis();
+        params.put("video_check_at", now);
+        params.put("video_cutoff_at", now - videoHeartbeatTimeout);
+        params.put("weather_fresh_after", now - 15000);
         // 航班接收机：和航班避让检查用同一个门槛，60 秒内送来过报文（航班或状态）就是在线（2026-10-26 航班避让，2026-10-28 放宽）。
         params.put("adsb_fresh_after", clock.nowMillis() - com.uav.lowaltitude.modules.flightavoidance.domain.FlightAvoidancePolicy.DATA_STALE_MILLIS);
         return params;
@@ -438,6 +457,14 @@ public class DeviceRepository {
                     version=version+1, updated_at=:updated_at
                 WHERE device_id=:device_id AND version=:expected_version AND deleted_at IS NULL
                 """, p);
+    }
+
+    public void suspendVideoStatus(String id, long now) {
+        new VideoStatusRepository(jdbc).suspend(id, now);
+    }
+
+    public void removeVideoStatus(String id) {
+        jdbc.update("DELETE FROM eo_video_status_binding WHERE ops_device_id=?", id);
     }
 
     public int setEnabled(String deviceId, long expectedVersion, boolean enabled, long now) {
@@ -786,18 +813,21 @@ public class DeviceRepository {
      * 与光电跟踪选设备同一口径（按目标的机构与区域），不看调用者的设备范围。
      */
     public EoAvailability eoAvailability(String orgId, String districtId) {
-        if (orgId == null || districtId == null) return new EoAvailability(0, 0);
+        if (orgId == null || districtId == null) return new EoAvailability(0, 0, 0);
         return jdbc.queryForObject("""
                 SELECT COUNT(*) AS total,
-                       COALESCE(SUM(CASE WHEN d.enabled=TRUE AND st.connectivity='ONLINE' THEN 1 ELSE 0 END),0) AS online
+                       COALESCE(SUM(CASE WHEN d.enabled=TRUE AND st.connectivity='ONLINE'
+                           AND COALESCE(src.protocol_code,'')<>'EO_VIDEO_ONLY_V1' THEN 1 ELSE 0 END),0) AS online,
+                       COALESCE(SUM(CASE WHEN src.protocol_code='EO_VIDEO_ONLY_V1' THEN 1 ELSE 0 END),0) AS video_only
                 FROM ops_device d JOIN device_business_scope bs ON bs.ops_device_id=d.device_id
+                LEFT JOIN ops_integration_source src ON src.source_id=d.source_id
                 LEFT JOIN ops_device_state st ON st.device_id=d.device_id
                 WHERE d.deleted_at IS NULL AND UPPER(d.device_type_code) IN ('EO','OE')
                   AND bs.owner_org_id=? AND bs.district_id=?
-                """, (rs, i) -> new EoAvailability(rs.getInt("total"), rs.getInt("online")), orgId, districtId);
+                """, (rs, i) -> new EoAvailability(rs.getInt("total"), rs.getInt("online"),rs.getInt("video_only")), orgId, districtId);
     }
 
-    public record EoAvailability(int total, int online) { }
+    public record EoAvailability(int total, int online, int videoOnly) { }
 
     public boolean hasActiveWork(String id) {
         return hasActiveWork(id, false);
@@ -918,7 +948,10 @@ public class DeviceRepository {
             sql.append(" AND (LOWER(d.device_no) LIKE :keyword OR LOWER(d.name) LIKE :keyword)");
             p.put("keyword", "%" + q.keyword.toLowerCase() + "%");
         }
-        add(sql, p, "d.device_type_code", "type_code", q.typeCode);
+        // The video catalog writes "eo" while the existing EO situation query uses "EO".
+        if ("EO".equalsIgnoreCase(q.typeCode) || "OE".equalsIgnoreCase(q.typeCode))
+            sql.append(" AND UPPER(d.device_type_code) IN ('EO','OE')");
+        else add(sql, p, "d.device_type_code", "type_code", q.typeCode);
         add(sql, p, "d.channel", "channel", q.channel);
         add(sql, p, "d.region_name", "region", q.region);
         add(sql, p, "d.vendor", "vendor", q.vendor);

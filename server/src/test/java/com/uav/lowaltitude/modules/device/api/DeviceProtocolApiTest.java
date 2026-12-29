@@ -5,6 +5,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -204,7 +205,7 @@ class DeviceProtocolApiTest {
         String org=jdbc.queryForObject("SELECT org_id FROM app_org WHERE org_code='ORG-DEV'",String.class);
         String district=jdbc.queryForObject("SELECT district_id FROM app_district ORDER BY district_id FETCH FIRST 1 ROW ONLY",String.class);
         String deviceNo="COORD-"+UUID.randomUUID();
-        var body=mapper.createObjectNode().put("protocol_code","RADAR_TCP_V3_0_0").put("device_no",deviceNo).put("name","位置声明")
+        var body=mapper.createObjectNode().put("protocol_code","COUNTERMEASURE_TCP_4CH_V2_0").put("device_no",deviceNo).put("name","位置声明")
                 .put("host","192.0.2.88").put("port",5001).put("allowed_cidrs","192.0.2.0/24")
                 .put("owner_org_id",org).put("district_id",district).put("longitude",119.27).put("latitude",32.56);
         if(coordinateSystem!=null)body.put("coordinate_system",coordinateSystem);
@@ -213,6 +214,42 @@ class DeviceProtocolApiTest {
                 .contentType(MediaType.APPLICATION_JSON).content(body.toString())).andExpect(status().is(valid?200:400));
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ops_integration_source WHERE source_code=?",Long.class,deviceNo)).isEqualTo(valid?1L:0L);
         if(valid)assertThat(jdbc.queryForObject("SELECT coordinate_system FROM ops_device WHERE device_no=?",String.class,deviceNo)).isEqualTo("WGS-84");
+    }
+
+    @Test void radarPositionCannotBeTypedOrErasedEvenWithRtkOff() throws Exception {
+        String token=login();
+        String org=jdbc.queryForObject("SELECT org_id FROM app_org WHERE org_code='ORG-DEV'",String.class);
+        String district=jdbc.queryForObject("SELECT district_id FROM app_district ORDER BY district_id FETCH FIRST 1 ROW ONLY",String.class);
+        String deviceNo="AUTO-"+UUID.randomUUID();
+        var body=mapper.createObjectNode().put("protocol_code","RADAR_TCP_V3_0_0").put("device_no",deviceNo)
+                .put("name","雷达只读定位").put("host","192.0.2.88").put("port",5001).put("allowed_cidrs","192.0.2.0/24")
+                .put("owner_org_id",org).put("district_id",district).put("rtk_enabled",false)
+                .put("longitude",101.25).put("latitude",32.56).put("coordinate_system","WGS84");
+        mvc.perform(post("/api/v1/devices/onboard").header("Authorization",bearer(token))
+                .contentType(MediaType.APPLICATION_JSON).content(body.toString())).andExpect(status().isBadRequest());
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ops_integration_source WHERE source_code=?",Long.class,deviceNo)).isZero();
+        body.remove(List.of("longitude","latitude","coordinate_system"));
+        var data=mapper.readTree(mvc.perform(post("/api/v1/devices/onboard").header("Authorization",bearer(token))
+                .contentType(MediaType.APPLICATION_JSON).content(body.toString())).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.device.position_mode").value("AUTO"))
+                .andReturn().getResponse().getContentAsString()).path("data");
+        String id=data.path("device").path("device_id").asText();
+        jdbc.update("UPDATE ops_device SET longitude=100.73,latitude=30.31,coordinate_system='WGS-84' WHERE device_id=?",id);
+        var update=mapper.createObjectNode().put("source_id",data.path("source_id").asText()).put("external_device_id",deviceNo)
+                .put("device_no",deviceNo).put("device_type_code","radar").put("device_type_name","雷达")
+                .put("channel","雷达直连").put("version",data.path("device").path("version").asLong())
+                .put("owner_org_id",org).put("district_id",district).put("name","改名称")
+                .put("longitude",120.2).put("latitude",33.8).put("coordinate_system","WGS-84");
+        update.set("protocol_configuration",data.path("protocol_configuration"));
+        update.set("connection",data.path("connection"));
+        mvc.perform(put("/api/v1/devices/"+id).header("Authorization",bearer(token))
+                .contentType(MediaType.APPLICATION_JSON).content(update.toString())).andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error.code").value("POSITION_READ_ONLY"));
+        update.remove(List.of("longitude","latitude","coordinate_system"));
+        mvc.perform(put("/api/v1/devices/"+id).header("Authorization",bearer(token))
+                .contentType(MediaType.APPLICATION_JSON).content(update.toString())).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.longitude").value(100.73)).andExpect(jsonPath("$.data.latitude").value(30.31))
+                .andExpect(jsonPath("$.data.coordinate_system").value("WGS-84"));
     }
 
     @Test void tcpOnboardRequiresExplicitValidScopeAndRollsBackInvalidTuple() throws Exception {

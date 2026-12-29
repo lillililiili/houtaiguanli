@@ -218,9 +218,12 @@ class UavRiskCaseReadPostgresTest {
         repository.riskCases(f.identities());repository.measuredPunishment(punishment(f));return repository;
     }
     private static String completeDevice(Fixtures f,String auth,String actor,long completed) {
+        return completeDevice(f,auth,actor,completed,f.mode);
+    }
+    private static String completeDevice(Fixtures f,String auth,String actor,long completed,String deviceMode) {
         String device=f.jdbc.queryForObject("SELECT device_id FROM disposal_authorization WHERE authorization_id=?",String.class,auth),command=id();
-        f.jdbc.update("INSERT INTO ops_device(device_id,device_no,name,device_type_name,channel,source_mode,simulated,created_at,updated_at) VALUES(?,?,?,'反制','测试',?,?,?,?)",device,device,"Isolated counter",f.mode,!f.mode.equals("live"),f.now,f.now);
-        f.jdbc.update("INSERT INTO device_command(command_id,command_no,device_id,requested_by,command_type,reason,status,source_mode,simulated,completed_at,created_at,updated_at) VALUES(?,?,?,?,'COUNTERMEASURE_4CH_SET','Isolated real-off fixture','SUCCEEDED',?,?,?,?,?)",command,command,device,actor,f.mode,!f.mode.equals("live"),completed,f.now,f.now);
+        f.jdbc.update("INSERT INTO ops_device(device_id,device_no,name,device_type_name,channel,source_mode,simulated,created_at,updated_at) VALUES(?,?,?,'反制','测试',?,?,?,?)",device,device,"Isolated counter",deviceMode,!f.mode.equals("live"),f.now,f.now);
+        f.jdbc.update("INSERT INTO device_command(command_id,command_no,device_id,requested_by,command_type,reason,status,source_mode,simulated,completed_at,created_at,updated_at) VALUES(?,?,?,?,'COUNTERMEASURE_4CH_SET','Isolated real-off fixture','SUCCEEDED',?,?,?,?,?)",command,command,device,actor,deviceMode,!f.mode.equals("live"),completed,f.now,f.now);
         f.jdbc.update("INSERT INTO countermeasure_4ch_command(command_id,action,mask,authorization_id) VALUES(?,'SET_MASK',0,?)",command,auth);
         f.jdbc.update("UPDATE disposal_authorization SET execution_command_id=? WHERE authorization_id=?",command,auth);
         f.jdbc.update("INSERT INTO disposal_device_run(authorization_id,device_id,on_command_id,on_at,off_due_at,off_command_id,off_attempts,created_at) VALUES(?,?,?,?,?,?,1,?)",auth,device,id(),at(completed-100000),at(completed-1000),command,at(completed-100000));
@@ -1024,8 +1027,8 @@ class UavRiskCaseReadPostgresTest {
                 .extracting(AlarmReadRepository.AlarmRow::riskCaseId).containsExactly(cycle.episode());
     }
 
-    @ParameterizedTest @ValueSource(strings={"live","replay"})
-    void situationCompletionRequiresSuccessfulTimelyCountermeasureOffReceipt(String mode){
+    @ParameterizedTest @org.junit.jupiter.params.provider.CsvSource({"live,live","replay,replay","replay,live"})
+    void situationCompletionRequiresSuccessfulTimelyCountermeasureOffReceipt(String mode,String deviceMode){
         Fixtures f=new Fixtures(DATABASE,mode);Cycle cycle=f.predict(id(),f.now-2000);
         String event=f.enter(List.of(cycle)),actor=actor(f);
         long finished=f.now+1000,later=f.now+5000;
@@ -1034,8 +1037,24 @@ class UavRiskCaseReadPostgresTest {
         String auth=authorization(f,cycle.episode(),event,actor,"COMPLETED");
         f.jdbc.update("UPDATE disposal_authorization SET updated_at=? WHERE authorization_id=?",at(finished),auth);
         assertThat(identities.situationCompletedTargets(List.of(f.target))).as("A COMPLETED label without a real off receipt is insufficient").isEmpty();
-        String command=completeDevice(f,auth,actor,finished);
+        String command=completeDevice(f,auth,actor,finished,deviceMode);
         assertThat(identities.situationCompletedTargets(List.of(f.target))).containsExactly(f.target);
+        f.jdbc.update("UPDATE device_command SET simulated=NOT simulated WHERE command_id=?",command);
+        assertThat(identities.situationCompletedTargets(List.of(f.target))).as("Cannot exchange simulated and physical receipts").isEmpty();
+        f.jdbc.update("UPDATE device_command SET simulated=NOT simulated WHERE command_id=?",command);
+        if("replay".equals(mode)){
+            assertThat(new UavRiskCaseIdentity(f.jdbc,f.clock(later)).situationCompletedTargets(List.of(f.target)))
+                    .as("Replay completion requires QA simulation").isEmpty();
+        }
+        if(!mode.equals(deviceMode)){
+            var env=qaEnvironment().withProperty("app.flight-device-check.simulator-device-bridge-enabled","false");
+            var disabled=f.identities(later);
+            disabled.simulation(new com.uav.lowaltitude.platform.config.SimulationPolicy(env),env);
+            assertThat(disabled.situationCompletedTargets(List.of(f.target))).as("The simulator bridge must be enabled").isEmpty();
+            f.jdbc.update("UPDATE disposal_authorization SET risk_case_id=NULL WHERE authorization_id=?",auth);
+            assertThat(identities.situationCompletedTargets(List.of(f.target))).as("Mixed sources require an explicit risk case").isEmpty();
+            f.jdbc.update("UPDATE disposal_authorization SET risk_case_id=? WHERE authorization_id=?",cycle.episode(),auth);
+        }
 
         for(String status:List.of("QUEUED","FAILED","TIMED_OUT")){
             f.jdbc.update("UPDATE device_command SET status=? WHERE command_id=?",status,command);
@@ -1061,6 +1080,21 @@ class UavRiskCaseReadPostgresTest {
         assertThat(identities.situationCompletedTargets(List.of(f.target))).containsExactly(f.target);
     }
 
+    @Test void situationSimulatedLiveReceiptNeedsMatchingSimulatedStartAndQa(){
+        Fixtures f=new Fixtures(DATABASE,"live");Cycle cycle=f.predict(id(),f.now-2000);
+        String event=f.enter(List.of(cycle)),actor=actor(f),auth=authorization(f,cycle.episode(),event,actor,"COMPLETED");
+        long finished=f.now+1000,later=f.now+5000;
+        String off=completeDevice(f,auth,actor,finished);
+        var identities=f.identities(later);
+        f.jdbc.update("UPDATE device_command SET simulated=true,authorization_id=? WHERE command_id=?",auth,off);
+        assertThat(identities.situationCompletedTargets(List.of(f.target))).isEmpty();
+        f.jdbc.update("INSERT INTO device_command(command_id,command_no,device_id,requested_by,command_type,reason,status,source_mode,simulated,completed_at,created_at,updated_at,authorization_id)"
+                +" SELECT on_command_id,on_command_id,device_id,?,'COUNTERMEASURE_4CH','Simulated start','SUCCEEDED','live',true,?,?,?,authorization_id"
+                +" FROM disposal_device_run WHERE authorization_id=?",actor,f.now,f.now,f.now,auth);
+        assertThat(identities.situationCompletedTargets(List.of(f.target))).containsExactly(f.target);
+        assertThat(new UavRiskCaseIdentity(f.jdbc,f.clock(later)).situationCompletedTargets(List.of(f.target))).isEmpty();
+    }
+
     @ParameterizedTest @ValueSource(strings={"live","replay"})
     void situationCompletionWaitsForEveryAreaAndDoesNotBorrowAnOlderAuthorization(String mode){
         Fixtures f=new Fixtures(DATABASE,mode);Cycle first=f.predict(id(),f.now-2000),second=f.predict(id(),f.now-1000);
@@ -1071,7 +1105,12 @@ class UavRiskCaseReadPostgresTest {
         var identities=f.identities(later);
         assertThat(identities.situationCompletedTargets(List.of(f.target))).as("The independent second area is still entered").isEmpty();
         String secondAuth=authorization(f,second.episode(),event,actor,"COMPLETED");
-        completeDevice(f,secondAuth,actor,finished+1000);
+        assertThat(identities.situationCompletedTargets(List.of(f.target))).as("A completion label in the second area cannot use the first area's receipt").isEmpty();
+        String secondOff=completeDevice(f,secondAuth,actor,finished+1000,"live");
+        assertThat(identities.situationCompletedTargets(List.of(f.target))).containsExactly(f.target);
+        f.jdbc.update("UPDATE device_command SET simulated=NOT simulated WHERE command_id=?",secondOff);
+        assertThat(identities.situationCompletedTargets(List.of(f.target))).as("Each completed area must have its own compatible receipt").isEmpty();
+        f.jdbc.update("UPDATE device_command SET simulated=NOT simulated WHERE command_id=?",secondOff);
         assertThat(identities.situationCompletedTargets(List.of(f.target))).containsExactly(f.target);
 
         String newer=authorization(f,second.episode(),event,actor,"EXECUTING");
@@ -1097,21 +1136,22 @@ class UavRiskCaseReadPostgresTest {
     }
 
     @ParameterizedTest @org.junit.jupiter.params.provider.CsvSource({
-            "live,SYSTEM_PREDICTION_STOP","replay,SYSTEM_PREDICTION_STOP",
-            "live,MANUAL","replay,MANUAL","live,SYSTEM_AIRCRAFT_STOP","replay,SYSTEM_AIRCRAFT_STOP"})
-    void situationCompletionWaitsForStopReceiptFromEveryOrigin(String mode,String origin){
+            "live,SYSTEM_PREDICTION_STOP,live","replay,SYSTEM_PREDICTION_STOP,replay","replay,SYSTEM_PREDICTION_STOP,live",
+            "live,MANUAL,live","replay,MANUAL,replay","replay,MANUAL,live",
+            "live,SYSTEM_AIRCRAFT_STOP,live","replay,SYSTEM_AIRCRAFT_STOP,replay","replay,SYSTEM_AIRCRAFT_STOP,live"})
+    void situationCompletionWaitsForStopReceiptFromEveryOrigin(String mode,String origin,String deviceMode){
         Fixtures f=new Fixtures(DATABASE,mode);Cycle cycle=f.predict(id(),f.now-2000);
         String event=f.enter(List.of(cycle)),actor=actor(f),auth=authorization(f,cycle.episode(),event,actor,"COMPLETED");
         long finished=f.now+1000,later=f.now+5000;
-        completeDevice(f,auth,actor,finished);
+        completeDevice(f,auth,actor,finished,deviceMode);
         var identities=f.identities(later);
         assertThat(identities.situationCompletedTargets(List.of(f.target))).containsExactly(f.target);
         String device=f.jdbc.queryForObject("SELECT device_id FROM disposal_authorization WHERE authorization_id=?",String.class,auth);
         String stop=id(),command=id();
         f.jdbc.update("INSERT INTO disposal_emergency_stop(stop_id,event_id,requested_by,requested_at,note,request_origin) VALUES(?,?,?,?,?,?)",stop,event,actor,finished+100,"Isolated pending stop",origin);
-        f.jdbc.update("INSERT INTO disposal_emergency_stop_device(stop_id,device_id,authorization_id,device_name,channel,source_mode,simulated,stop_status,detail) VALUES(?,?,?,'Isolated counter','COUNTERMEASURE_4CH',?,?,'QUEUED','Awaiting all-off')",stop,device,auth,mode,!mode.equals("live"));
+        f.jdbc.update("INSERT INTO disposal_emergency_stop_device(stop_id,device_id,authorization_id,device_name,channel,source_mode,simulated,stop_status,detail) VALUES(?,?,?,'Isolated counter','COUNTERMEASURE_4CH',?,?,'QUEUED','Awaiting all-off')",stop,device,auth,deviceMode,!mode.equals("live"));
         assertThat(identities.situationCompletedTargets(List.of(f.target))).as("%s without a command receipt remains visible",origin).isEmpty();
-        f.jdbc.update("INSERT INTO device_command(command_id,command_no,device_id,requested_by,command_type,reason,status,source_mode,simulated,created_at,updated_at) VALUES(?,?,?,?,'COUNTERMEASURE_ALL_OFF','Isolated pending stop','QUEUED',?,?,?,?)",command,command,device,actor,mode,!mode.equals("live"),finished+100,finished+100);
+        f.jdbc.update("INSERT INTO device_command(command_id,command_no,device_id,requested_by,command_type,reason,status,source_mode,simulated,created_at,updated_at) VALUES(?,?,?,?,'COUNTERMEASURE_ALL_OFF','Isolated pending stop','QUEUED',?,?,?,?)",command,command,device,actor,deviceMode,!mode.equals("live"),finished+100,finished+100);
         f.jdbc.update("UPDATE disposal_emergency_stop_device SET command_id=? WHERE stop_id=? AND device_id=?",command,stop,device);
         for(String status:List.of("QUEUED","TIMED_OUT","FAILED")){
             f.jdbc.update("UPDATE device_command SET status=? WHERE command_id=?",status,command);
@@ -1123,11 +1163,13 @@ class UavRiskCaseReadPostgresTest {
         assertThat(identities.situationCompletedTargets(List.of(f.target))).as("%s needs a recorded stop completion time",origin).isEmpty();
         f.jdbc.update("UPDATE device_command SET completed_at=? WHERE command_id=?",later+1,command);
         assertThat(identities.situationCompletedTargets(List.of(f.target))).as("%s cannot use a future stop receipt",origin).isEmpty();
-        f.jdbc.update("UPDATE device_command SET completed_at=?,source_mode=? WHERE command_id=?",later,"live".equals(mode)?"replay":"live",command);
+        f.jdbc.update("UPDATE device_command SET completed_at=?,simulated=NOT simulated WHERE command_id=?",later,command);
+        assertThat(identities.situationCompletedTargets(List.of(f.target))).as("%s requires matching simulation flags",origin).isEmpty();
+        f.jdbc.update("UPDATE device_command SET simulated=NOT simulated,source_mode=? WHERE command_id=?","live".equals(deviceMode)?"replay":"live",command);
         assertThat(identities.situationCompletedTargets(List.of(f.target))).as("%s cannot borrow a stop receipt from another source",origin).isEmpty();
         String otherDevice=id();
-        f.jdbc.update("INSERT INTO ops_device(device_id,device_no,name,device_type_name,channel,source_mode,simulated,created_at,updated_at) VALUES(?,?,?,'反制','测试',?,?,?,?)",otherDevice,otherDevice,"Other isolated counter",mode,!mode.equals("live"),f.now,f.now);
-        f.jdbc.update("UPDATE device_command SET source_mode=?,device_id=? WHERE command_id=?",mode,otherDevice,command);
+        f.jdbc.update("INSERT INTO ops_device(device_id,device_no,name,device_type_name,channel,source_mode,simulated,created_at,updated_at) VALUES(?,?,?,'反制','测试',?,?,?,?)",otherDevice,otherDevice,"Other isolated counter",deviceMode,!mode.equals("live"),f.now,f.now);
+        f.jdbc.update("UPDATE device_command SET source_mode=?,device_id=? WHERE command_id=?",deviceMode,otherDevice,command);
         assertThat(identities.situationCompletedTargets(List.of(f.target))).as("%s cannot borrow another device's stop receipt",origin).isEmpty();
         f.jdbc.update("UPDATE device_command SET device_id=? WHERE command_id=?",device,command);
         assertThat(identities.situationCompletedTargets(List.of(f.target))).as("%s is settled only after the matching timely receipt is restored",origin).containsExactly(f.target);

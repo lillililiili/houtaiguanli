@@ -308,6 +308,7 @@ public class DeviceService {
         Map<String, Object> values = values(mutation, now);
         values.put("device_id", id);
         SourceSelection source = source(mutation.sourceId());
+        requirePositionPolicy(mutation, source, null, values);
         values.put("source_mode", source.mode());
         values.put("simulated", source.simulated());
         try {
@@ -340,15 +341,16 @@ public class DeviceService {
             repository.requireSourceInUnit(mutation.sourceId(),ownerOrgId);
         }
         rejectWeatherMutation(mutation);
-        if ("weather_sensor".equals(text(requiredDevice(id), "device_type_code")))
+        Map<String, Object> current = requiredDevice(id);
+        if ("weather_sensor".equals(text(current, "device_type_code")))
             throw bad("WEATHER_REGISTRATION_REQUIRED", "请通过天气传感器档案修改设备");
-        if (DeviceProtocolCodes.EO_VIDEO_ONLY_V1.equals(text(requiredDevice(id), "protocol_code")))
+        if (DeviceProtocolCodes.EO_VIDEO_ONLY_V1.equals(text(current, "protocol_code")))
             throw bad("VIDEO_REGISTRATION_REQUIRED", "请通过光电视频设备档案修改资料，不能更换来源或控制协议");
         validate(mutation);
-        requiredDevice(id);
         long now = clock.nowMillis();
         SourceSelection source = source(mutation.sourceId());
         Map<String, Object> values = values(mutation, now);
+        requirePositionPolicy(mutation, source, current, values);
         values.put("source_mode", source.mode());
         values.put("simulated", source.simulated());
         try {
@@ -388,6 +390,7 @@ public class DeviceService {
         if (enabled) DeviceCatalogTypes.requireRegistrable(text(device, "device_type_code"));
         long now = clock.nowMillis();
         if (repository.setEnabled(id, version, enabled, now) != 1) throw conflict();
+        if (videoOnly && bool(device,"eo_status_bound")) repository.suspendVideoStatus(id, now);
         tcpScopes.enabled(id,enabled,now);
         repository.addEvent(UUID.randomUUID().toString(), id, enabled ? "DEVICE_ENABLED" : "DEVICE_DISABLED", "WARN",
                 (enabled ? "设备已启用：" : "设备已停用：") + reason.trim(), now, "mock".equals(properties.getSourceMode()));
@@ -419,6 +422,7 @@ public class DeviceService {
         idempotency.claim(key, "device.delete:" + id + ":" + version + ":" + reason.trim());
         long now = clock.nowMillis();
         if (repository.markDeleted(id, version, now) != 1) throw conflict();
+        if (bool(device,"eo_status_bound")) repository.removeVideoStatus(id);
         tcpScopes.enabled(id,false,now);
         List<String> busy = repository.catalogBlockingReasons(id);
         if (!busy.isEmpty())
@@ -619,6 +623,28 @@ public class DeviceService {
             throw bad("WEATHER_REGISTRATION_REQUIRED", "请通过天气传感器登记入口保存");
     }
 
+    private static void requirePositionPolicy(DeviceMutation input, SourceSelection source,
+                                               Map<String, Object> current, Map<String, Object> values) {
+        DevicePositionMode mode = DevicePositionMode.resolve(source.protocolCode(), blankToNull(input.deviceTypeCode()),
+                source.mode(), source.simulated());
+        if (current != null) {
+            var prior = DevicePositionMode.resolve(text(current, "protocol_code"), text(current, "device_type_code"),
+                    text(current, "source_mode"), bool(current, "simulated"));
+            if (mode != prior) {
+                throw bad("POSITION_MODE_CHANGE", "不能通过修改接入来源或设备类型切换定位方式");
+            }
+        }
+        if (mode == DevicePositionMode.MANUAL) return;
+        if (input.longitude() != null || input.latitude() != null)
+            throw bad("POSITION_READ_ONLY", mode.readOnlyReason());
+        // A metadata-only PUT must never erase or relabel a position. The UPDATE is version guarded.
+        if (current != null) {
+            values.put("longitude", decimal(current, "longitude"));
+            values.put("latitude", decimal(current, "latitude"));
+            values.put("coordinate_system", text(current, "coordinate_system"));
+        }
+    }
+
     private void validate(DeviceMutation m) {
         DeviceCatalogTypes.requireRegistrable(m.deviceTypeCode());
         if (m == null || blankToNull(m.deviceNo()) == null || blankToNull(m.name()) == null
@@ -766,7 +792,8 @@ public class DeviceService {
                 decimal(r, "longitude"), decimal(r, "latitude"), text(r, "coordinate_system"),
                 text(r, "fusion_device_id"), coverage(r),text(r,"owner_org_id"),text(r,"district_id"),
                 reportLag, timeUntrusted(reportLag, fusionProperties.getTimeUntrustedLagMillis()),
-                longValue(r, "observed_at"), longValue(r, "received_at"), longValue(r, "state_version"));
+                longValue(r, "observed_at"), longValue(r, "received_at"), longValue(r, "state_version"),
+                bool(r, "eo_status_bound"), bool(r, "eo_status_subscribed"));
     }
 
     /**
@@ -950,7 +977,13 @@ public class DeviceService {
                                 String protocolCode, String protocolVersion,
                                 BigDecimal longitude, BigDecimal latitude, String coordinateSystem,
                                 String fusionDeviceId, Coverage coverage, String ownerOrgId, String districtId,
-                                Long reportLagMs, boolean timeUntrusted, Long observedAt, Long receivedAt, Long stateVersion) { }
+                                Long reportLagMs, boolean timeUntrusted, Long observedAt, Long receivedAt, Long stateVersion,
+                                boolean eoStatusBound, boolean eoStatusSubscribed) {
+        @com.fasterxml.jackson.annotation.JsonProperty("position_mode")
+        public DevicePositionMode positionMode() {
+            return DevicePositionMode.resolve(protocolCode, deviceTypeCode, sourceMode, simulated);
+        }
+    }
     public record Coverage(String kind, String status, BigDecimal radiusM, BigDecimal rangeM,
                            BigDecimal azimuthDeg, BigDecimal fovDeg, String availabilityReason,
                            String sourceLabel, Long updatedAt, Long version) { }

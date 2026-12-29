@@ -174,6 +174,15 @@ public class ProtocolDataRepository {
     }
 
     @Transactional
+    public void saveRadarHeartbeat(String deviceId, String frameId, long now) {
+        var before = monitoring.lockOrInitialize(deviceId, now);
+        upsertRuntime(deviceId, "RADAR_TCP_V3_0_0", "ONLINE", "LOGGED_IN", null, now,
+                frameId, null, null, null, null, null, null);
+        updateDeviceState(deviceId, "ONLINE", now, before.simulated(), Map.of());
+        monitoring.accepted(before, "HEARTBEAT", now);
+    }
+
+    @Transactional
     public void saveRadarRegisters(String deviceId, String frameId, Map<String, Object> registers, long now) {
         var before = monitoring.lockOrInitialize(deviceId,now);
         Map<String, Object> previous = runtime(deviceId);

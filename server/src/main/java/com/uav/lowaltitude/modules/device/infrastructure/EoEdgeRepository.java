@@ -31,7 +31,13 @@ public class EoEdgeRepository {
             """;
     private final JdbcTemplate jdbc;
     private final DeviceMonitoringEventRepository monitoring;
-    public EoEdgeRepository(JdbcTemplate jdbc) { this.jdbc = jdbc; this.monitoring = new DeviceMonitoringEventRepository(jdbc); }
+    private final VideoStatusRepository videoStatus;
+    public VideoStatusRepository videoStatus() { return videoStatus; }
+    public EoEdgeRepository(JdbcTemplate jdbc) {
+        this.jdbc = jdbc;
+        this.monitoring = new DeviceMonitoringEventRepository(jdbc);
+        this.videoStatus = new VideoStatusRepository(jdbc);
+    }
     public DeviceMonitoringEventRepository monitoringEvents() { return monitoring; }
     public Map<String,Object> cameraSnapshot(String device) {
         return jdbc.queryForList("SELECT camera_status_json,camera_received_at,work_state FROM eo_device_binding WHERE ops_device_id=?",device)
@@ -128,7 +134,7 @@ public class EoEdgeRepository {
     }
 
     private void ensureEdge(Registration p, long now) {
-        List<Map<String, Object>> existing = jdbc.queryForList("SELECT * FROM eo_edge WHERE edge_id=?", p.edgeId());
+        List<Map<String, Object>> existing = jdbc.queryForList("SELECT * FROM eo_edge WHERE edge_id=? FOR UPDATE", p.edgeId());
         if (existing.isEmpty()) {
             jdbc.update("""
                     INSERT INTO eo_edge(edge_id,broker_id,source_mode,owner_org_id,district_id,created_at,updated_at)
@@ -136,6 +142,9 @@ public class EoEdgeRepository {
                     """, p.edgeId(), p.brokerId(), p.sourceMode(), p.ownerOrgId(), p.districtId(), now, now);
             return;
         }
+        if (!jdbc.queryForList("SELECT ops_device_id FROM eo_video_status_binding WHERE edge_id=? AND external_device_id=?",
+                p.edgeId(), p.externalDeviceId()).isEmpty())
+            throw new IllegalArgumentException("EDGE_IDENTITY_CONFLICT");
         Map<String, Object> row = existing.get(0);
         if (!p.brokerId().equals(row.get("broker_id")) || !p.sourceMode().equals(row.get("source_mode"))
                 || !p.ownerOrgId().equals(row.get("owner_org_id")) || !p.districtId().equals(row.get("district_id")))
@@ -169,6 +178,7 @@ public class EoEdgeRepository {
     }
     public void subscribed(String brokerId, boolean subscribed) {
         jdbc.update("UPDATE eo_device_binding SET subscribed=? WHERE broker_id=?", subscribed, brokerId);
+        if (!subscribed) videoStatus.disconnected(brokerId);
     }
     public void subscribedDevice(String opsDeviceId, boolean subscribed) {
         jdbc.update("UPDATE eo_device_binding SET subscribed=? WHERE ops_device_id=?", subscribed, opsDeviceId);
@@ -244,7 +254,8 @@ public class EoEdgeRepository {
     public void expire(long now, long timeoutMillis) {
         var ids = jdbc.queryForList("""
                 SELECT device_id FROM ops_device_state WHERE connectivity='ONLINE' AND last_heartbeat_at<=?
-                AND device_id IN (SELECT ops_device_id FROM eo_device_binding) ORDER BY device_id
+                AND device_id IN (SELECT ops_device_id FROM eo_device_binding
+                    UNION ALL SELECT ops_device_id FROM eo_video_status_binding) ORDER BY device_id
                 """, String.class, now - timeoutMillis);
         for (String id : ids) {
             var before = monitoring.lock(id);
@@ -257,6 +268,7 @@ public class EoEdgeRepository {
                 jdbc.update("""
                 UPDATE protocol_runtime_state SET connection_state='OFFLINE',updated_at=?,version=version+1
                 WHERE device_id=? AND connection_state='ONLINE' AND last_heartbeat_at<=?
+                    AND EXISTS(SELECT 1 FROM eo_device_binding b WHERE b.ops_device_id=protocol_runtime_state.device_id)
                 """, now, id, now - timeoutMillis);
                 monitoring.changed(before, now);
             }

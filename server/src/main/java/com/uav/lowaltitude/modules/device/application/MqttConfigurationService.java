@@ -147,7 +147,7 @@ public class MqttConfigurationService {
         var eo=edges.binding(id,true);
         if(eo!=null) {
             requiredBroker(eo.brokerId(),true);
-            if(!eo.brokerId().equals(p.brokerId()) || !eo.edgeId().equals(p.edgeId())
+            if(!eo(p) || !eo.brokerId().equals(p.brokerId()) || !eo.edgeId().equals(p.edgeId())
                     || !eo.externalDeviceId().equals(p.externalDeviceId()) || !eo.sourceMode().equals(p.sourceMode())
                     || !eo.ownerOrgId().equals(p.ownerOrgId()) || !eo.districtId().equals(p.districtId()))
                 throw bad("接入身份不可更改；仅可编辑名称、厂家和型号");
@@ -157,7 +157,7 @@ public class MqttConfigurationService {
         }
         Binding b=binding(id);
         requiredBroker(b.brokerId(),true); repository.binding(id,true);
-        if(!b.brokerId().equals(p.brokerId()) || !b.providerCode().equals(p.providerCode())
+        if(eo(p) || !b.brokerId().equals(p.brokerId()) || !b.providerCode().equals(p.providerCode())
                 || !b.externalDeviceId().equals(p.externalDeviceId()) || !b.deviceTypeAbbr().equals(p.deviceTypeAbbr())
                 || !b.sourceMode().equals(p.sourceMode()) || !b.ownerOrgId().equals(p.ownerOrgId()) || !b.districtId().equals(p.districtId()))
             throw bad("接入身份不可更改；仅可编辑名称、厂家和型号");
@@ -260,6 +260,9 @@ public class MqttConfigurationService {
         try {
             com.uav.lowaltitude.platform.geo.Wgs84Coordinates.requirePoint(p.longitude(),p.latitude(),p.coordinateSystem());
         } catch (IllegalArgumentException ex) { throw bad(ex.getMessage()); }
+        var mode = DevicePositionMode.resolve(p.protocolCode(), eo(p) ? "eo" : p.deviceTypeAbbr(),
+                p.sourceMode(), "replay".equals(p.sourceMode()));
+        if(p.longitude()!=null && mode!=DevicePositionMode.MANUAL) throw bad(mode.readOnlyReason());
         if(eo(p)) { segment(p.edgeId(),64); segment(p.externalDeviceId(),32); return; }
         boolean simulatorOnly = "replay".equals(p.sourceMode()) && SIMULATOR_ONLY_TYPES.contains(p.deviceTypeAbbr());
         if(!LingyunEnvelope.PROTOCOL.equals(p.protocolCode())

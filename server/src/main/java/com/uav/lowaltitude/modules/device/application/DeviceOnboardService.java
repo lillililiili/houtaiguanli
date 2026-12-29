@@ -68,6 +68,9 @@ public class DeviceOnboardService {
             throw bad(ex.getMessage());
         }
         boolean simulated = Boolean.TRUE.equals(request.simulated());
+        var positionMode = DevicePositionMode.resolve(request.protocolCode(), catalog.typeCode(), "live", simulated);
+        if (request.longitude() != null && positionMode != DevicePositionMode.MANUAL)
+            throw bad(positionMode.readOnlyReason());
         if (simulated) simulation.validate(user, request);
         retiredNumbers.reject(deviceNo);
         Source source;

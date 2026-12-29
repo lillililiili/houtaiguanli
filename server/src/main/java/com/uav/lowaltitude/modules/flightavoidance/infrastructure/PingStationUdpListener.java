@@ -3,6 +3,7 @@ package com.uav.lowaltitude.modules.flightavoidance.infrastructure;
 import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
@@ -11,6 +12,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -51,6 +53,7 @@ public class PingStationUdpListener implements SmartLifecycle {
     private final boolean enabled;
     private final int configuredPort;
     private final long flushMillis;
+    private Set<String> verifiedWgs84Stations = Set.of();
     private final Map<String, UnmatchedStation> unmatched = new ConcurrentHashMap<>();
     /** 攒着还没写库的报文，按识别码分；只在 {@link #handle} 和 {@link #flush} 里持锁访问。 */
     private final Map<String, Pending> pending = new LinkedHashMap<>();
@@ -66,6 +69,13 @@ public class PingStationUdpListener implements SmartLifecycle {
         this.flushMillis = Math.max(100L, flushMillis);
     }
 
+    @Value("${app.adsb.pingstation.verified-wgs84-stations:}")
+    void configureVerifiedStations(String setting) {
+        verifiedWgs84Stations = PingStationPosition.verifiedStations(setting);
+        if (!setting.isBlank() && verifiedWgs84Stations.isEmpty())
+            log.warn("接收机站址基准配置格式无效，仅接受显式声明 WGS-84 的站址");
+    }
+
     /** 实际监听的端口；没在监听时为 -1。 */
     public int port() { DatagramSocket s = socket; return s == null || s.isClosed() ? -1 : s.getLocalPort(); }
 
@@ -77,7 +87,9 @@ public class PingStationUdpListener implements SmartLifecycle {
     @Override public void start() {
         if (!enabled || thread != null) return;
         try {
-            socket = new DatagramSocket(new InetSocketAddress(configuredPort));
+            // 随机端口仅供隔离 UDP 回环验收。固定端口沿用原有绑定行为。
+            socket = new DatagramSocket(configuredPort == 0
+                    ? new InetSocketAddress(InetAddress.getLoopbackAddress(), 0) : new InetSocketAddress(configuredPort));
         } catch (SocketException e) {
             log.warn("航班接收机 UDP 端口 {} 打不开，收不到 pingStation 数据：{}", configuredPort, e.getMessage());
             socket = null;
@@ -146,13 +158,18 @@ public class PingStationUdpListener implements SmartLifecycle {
      */
     public int handle(String payload, String from) throws IOException {
         long now = clock.nowMillis();
-        PingStationMessage message = PingStationMessage.parse(json.readTree(payload), now);
+        var root = json.readTree(payload);
+        PingStationMessage message = PingStationMessage.parse(root, now);
         if (message == null) return -2;
+        PingStationPosition position = message.status()
+                ? PingStationPosition.parse(root, message.stationGuid(), now, verifiedWgs84Stations) : null;
         synchronized (pending) {
             Pending station = pending.computeIfAbsent(message.stationGuid(), guid -> new Pending());
             station.messages++;
             station.from = from;
             station.lastSeenAt = now;
+            if (position != null && (station.position == null || position.observedAt() > station.position.observedAt()))
+                station.position = position;
             for (FlightCheck.Aircraft a : message.aircraft()) {
                 FlightCheck.Aircraft old = station.aircraft.get(a.icao24());
                 if (old == null || old.observedAt() <= a.observedAt()) station.aircraft.put(a.icao24(), a);
@@ -178,6 +195,14 @@ public class PingStationUdpListener implements SmartLifecycle {
         for (Map.Entry<String, Pending> entry : batch.entrySet()) {
             String guid = entry.getKey();
             Pending station = entry.getValue();
+            // 独立处理状态和航班混批。站址写入失败不得回滚收数或阻断心跳。
+            if (station.position != null) {
+                try {
+                    service.receiveStationPosition(station.position, now);
+                } catch (RuntimeException ignored) {
+                    log.warn("接收机站址未能更新，继续处理航班和心跳");
+                }
+            }
             try {
                 boolean matched = station.aircraft.isEmpty() ? service.stationHeartbeat(guid, now)
                         : service.receiveFromStation(guid, new ArrayList<>(station.aircraft.values()), now) >= 0;
@@ -209,6 +234,7 @@ public class PingStationUdpListener implements SmartLifecycle {
     /** 一台接收机攒下的报文：每架航班只留时间最新的一条。 */
     private static final class Pending {
         final Map<String, FlightCheck.Aircraft> aircraft = new LinkedHashMap<>();
+        PingStationPosition position;
         int messages;
         String from;
         long lastSeenAt;

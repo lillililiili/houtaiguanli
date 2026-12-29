@@ -47,7 +47,7 @@ public class DeviceTrendRepository {
                 """;
         return jdbc.queryForList("WITH raw AS (" + source + """
                 ), numbered AS (
-                  SELECT *, FLOOR(CAST((received_at-:start) AS NUMERIC)/:step) AS bucket,
+                  SELECT *, FLOOR(CAST((received_at-:start) AS NUMERIC(20,0))/:step) AS bucket,
                     LAG(received_at) OVER (PARTITION BY code ORDER BY received_at) AS previous_at
                   FROM raw
                 ), ranked AS (

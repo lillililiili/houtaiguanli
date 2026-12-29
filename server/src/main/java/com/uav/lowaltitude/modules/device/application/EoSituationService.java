@@ -37,6 +37,11 @@ public class EoSituationService {
         return new Page(now,items,visible.page(),visible.size(),visible.total());
     }
     private Evidence evidence(DeviceService.DeviceSummary device) {
+        if (com.uav.lowaltitude.integration.device.DeviceProtocolCodes.EO_VIDEO_ONLY_V1.equals(device.protocolCode())) {
+            var snapshot = device.eoStatusBound() && device.eoStatusSubscribed() && "ONLINE".equals(device.connectivity())
+                    ? edges.videoStatus().camera(device.deviceId(), clock.nowMillis()) : null;
+            return new Evidence(device,snapshot,null,null,null,null,null,false);
+        }
         var row=edges.cameraSnapshot(device.deviceId());
         var task=edges.openTask(device.deviceId());
         String taskId=null,target=null;
@@ -54,6 +59,9 @@ public class EoSituationService {
         JsonNode camera=null;
         try {if(row!=null && row.get("camera_status_json")!=null)camera=json.readTree(row.get("camera_status_json").toString());}
         catch(Exception ignored) { }
+        if (device.eoStatusBound() && (row == null || !(row.get("last_heartbeat_at") instanceof Number heartbeat)
+                || heartbeat.longValue() <= policy.heartbeatCutoff(now) || heartbeat.longValue() > now
+                || !Objects.equals(device.lastHeartbeatAt(), heartbeat.longValue()))) camera = null;
         Camera measured=validate(camera,now,maxAge);
         String taskId=evidence.taskId(),target=evidence.targetId(),state="UNKNOWN";
         if(measured.reason()==null && camera!=null) {
@@ -71,7 +79,8 @@ public class EoSituationService {
         }
         return new Item(device.deviceId(),measured.observedAt(),measured.validUntil(),
                 measured.reason()==null?"READY":"UNKNOWN",measured.reason(),measured.azimuth(),measured.elevation(),
-                measured.hfov(),measured.vfov(),taskId,target,state,device.simulated(),device.sourceMode());
+                measured.hfov(),measured.vfov(),taskId,target,state,device.simulated(),device.sourceMode(),
+                device.eoStatusBound(),device.eoStatusSubscribed(),device.lastHeartbeatAt(),device.connectivity());
     }
     private record Evidence(DeviceService.DeviceSummary device,Map<String,Object> camera,Map<String,Object> task,
             Map<String,Object> command,com.uav.lowaltitude.modules.device.domain.EoEdgeConfiguration.Binding binding,
@@ -85,8 +94,10 @@ public class EoSituationService {
                 || !c.path("calibrated").isBoolean() || !c.path("calibrated").booleanValue())
             return unknown(observed,until,"CAMERA_REFERENCE_UNKNOWN");
         Double az=number(c,"panOrientAngle"),el=number(c,"tiltOrientAngle"),hf=number(c,"hfov"),vf=number(c,"vfov");
-        if(az==null || az<0 || az>=360 || el==null || el< -90 || el>90 || hf==null || hf<=0 || hf>180 || vf==null || vf<=0 || vf>180)
+        if(az==null || az< -180 || az>=360 || el==null || el< -90 || el>90 || hf==null || hf<=0 || hf>180 || vf==null || vf<=0 || vf>180)
             return unknown(observed,until,"CAMERA_ANGLES_INVALID");
+        // Protocol C also reports signed true-north angles. Normalize only the read model.
+        if(az<0)az=(360.0+az)%360.0;
         return new Camera(observed,until,null,az,el,hf,vf);
     }
     private static Double number(JsonNode c,String field) {
@@ -98,5 +109,6 @@ public class EoSituationService {
     @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.ALWAYS)
     public record Item(String deviceId,Long observedAt,Long validUntil,String status,String reason,Double azimuthDeg,
             Double elevationDeg,Double horizontalFovDeg,Double verticalFovDeg,String taskId,String targetId,
-            String trackingState,boolean simulated,String sourceMode) { }
+            String trackingState,boolean simulated,String sourceMode,boolean eoStatusBound,boolean eoStatusSubscribed,
+            Long lastHeartbeatAt,String connectivity) { }
 }

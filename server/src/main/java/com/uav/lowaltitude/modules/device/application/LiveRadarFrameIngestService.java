@@ -2,6 +2,7 @@ package com.uav.lowaltitude.modules.device.application;
 
 import java.util.List;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -14,17 +15,25 @@ import com.uav.lowaltitude.modules.fusion.FusionContracts.SourceObservationPort;
 
 /**
  * 雷达 TCP 航迹帧：ops inbox + 航迹落库 + 阶段 2 信封在同一事务。
- * 点迹/RTK 不走这里。提升是否真正写入 {@code live-radar:} 由 {@code SourceObservationPort} 的开关实现决定。
+ * 点迹和 RTK 分别落库，不提升到航迹。站址补录与本帧接收同一事务。
  */
 @Service
 public class LiveRadarFrameIngestService {
 
     private final ProtocolDataRepository protocolData;
     private final SourceObservationPort port;
+    private final RadarPositionService positions;
 
     public LiveRadarFrameIngestService(ProtocolDataRepository protocolData, SourceObservationPort port) {
+        this(protocolData, port, null);
+    }
+
+    @Autowired
+    public LiveRadarFrameIngestService(ProtocolDataRepository protocolData, SourceObservationPort port,
+                                       RadarPositionService positions) {
         this.protocolData = protocolData;
         this.port = port;
+        this.positions = positions;
     }
 
     static String trackMessageKey(String opsDeviceId, TrackBatch batch) {
@@ -60,6 +69,16 @@ public class LiveRadarFrameIngestService {
     public boolean ingestRtk(String sourceId,String deviceId,String key,String frameId,Rtk rtk,byte[] raw,long receivedAt) {
         if (!protocolData.insertInbox(sourceId,deviceId,key,raw,receivedAt)) return false;
         protocolData.saveRtk(deviceId,key,frameId,rtk,receivedAt);
+        protocolData.inboxProcessed(deviceId,key,receivedAt);
+        if (positions != null) positions.onRtk(deviceId,sourceId,key,frameId,receivedAt);
+        return true;
+    }
+
+    /** Keep the deployed R2 heartbeat handler independent of RTK station positioning. */
+    @Transactional
+    public boolean ingestHeartbeat(String sourceId,String deviceId,String key,String frameId,byte[] raw,long receivedAt) {
+        if (!protocolData.insertInbox(sourceId,deviceId,key,raw,receivedAt)) return false;
+        protocolData.saveRadarHeartbeat(deviceId,frameId,receivedAt);
         protocolData.inboxProcessed(deviceId,key,receivedAt);
         return true;
     }

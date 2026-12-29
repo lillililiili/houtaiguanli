@@ -195,6 +195,10 @@ class DeviceConsistencyApiTest {
     private String session(String role) {
         String id=UUID.randomUUID().toString(), token=UUID.randomUUID().toString();
         jdbc.update("INSERT INTO app_user(user_id,account,name,role_code,status,password_hash,fail_count,scope_mode,permission_version,created_at,updated_at,version) VALUES(?,?,?,?,'ACTIVE','unused',0,'ASSIGNED',0,0,0,0)",id,id,id,role);
+        // Ordinary device readers require both current unit membership and the matching scope tuple.
+        if (!"ROLE-ADMIN".equals(role)) {
+            jdbc.update("UPDATE app_user SET org_id=?,scope_org_rule='OWN_ORG' WHERE user_id=?",org,id);
+        }
         jdbc.update("INSERT INTO app_user_data_scope(user_id,org_id,district_id) VALUES(?,?,?)",id,org,district);
         jdbc.update("INSERT INTO app_session(session_id,user_id,expire_at,ip,permission_version) VALUES(?,?,?,'127.0.0.1',0)",token,id,System.currentTimeMillis()+3600000);
         return token;

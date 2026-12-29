@@ -36,6 +36,17 @@ public class ProtocolStatusService {
         Map<String, Object> device = devices.find(deviceId);
         if (device == null) throw new ApiException(HttpStatus.NOT_FOUND, "DEVICE_NOT_FOUND", "设备不存在");
         String protocolCode = text(device, "protocol_code");
+        if (DeviceProtocolCodes.EO_VIDEO_ONLY_V1.equals(protocolCode) && bool(device,"eo_status_bound")) {
+            boolean subscribed = bool(device,"eo_status_subscribed");
+            String state = text(device,"connectivity");
+            String reason = !bool(device,"enabled") ? "设备已停用" : !subscribed ? "协议 C 尚未确认订阅"
+                    : "OFFLINE".equals(state) ? "协议 C 心跳超时"
+                    : "ONLINE".equals(state) ? null : "协议 C 已订阅，等待有效心跳";
+            return new ProtocolStatus(deviceId,protocolCode,"1",text(device,"source_mode"),
+                    subscribed ? "CONNECTED" : "DISCONNECTED",reason,
+                    Map.of("control_supported",false,"eo_status_bound",true,"eo_status_subscribed",subscribed,
+                            "subscribed",subscribed,"heartbeat_state",state == null ? "UNKNOWN" : state));
+        }
         if (DeviceProtocolCodes.EO_VIDEO_ONLY_V1.equals(protocolCode))
             return new ProtocolStatus(deviceId,protocolCode,"1",text(device,"source_mode"),"NOT_APPLICABLE",
                     "仅视频接入，不建立设备控制会话；请在视频工作区检查各路画面",Map.of("control_supported",false));

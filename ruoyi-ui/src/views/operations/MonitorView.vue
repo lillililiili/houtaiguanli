@@ -14,7 +14,7 @@ import ErrorAlert from '@/components/ErrorAlert.vue';
 import DeviceTrendPanel from '@/components/DeviceTrendPanel.vue';
 import EoTaskPanel from './EoTaskPanel.vue';
 import { deviceApi } from '@/api/devices.js';
-import { deviceCatalogParams, readDevicePages } from '@/utils/deviceCatalog.js';
+import { catalogChannelText, catalogConnectionText, catalogHealthText, deviceCatalogParams, eoSubscriptionText, readDevicePages } from '@/utils/deviceCatalog.js';
 import { display, formatDeviceNo, statusText, statusType } from '@/utils/format.js';
 
 const route = useRoute(), router = useRouter(), auth = useAuthStore();
@@ -53,8 +53,19 @@ let selectedGeneration = 0;
 let alive = true;
 
 const selected = computed(() => tree.value.find(item => item.device_id === selectedId.value));
+// 设备树和状态独立刷新。只有同设备、同模拟标识，才能用台账身份解释状态读数。
+const selectedStatus = computed(() => {
+  const row = selected.value;
+  const current = state.value;
+  if (!current) return {};
+  const reading = { connectivity: current.connectivity, health_code: current.health_code,
+    last_heartbeat_at: current.last_heartbeat_at, simulated: current.simulated };
+  if (!row || current.device_id !== selectedId.value || current.simulated !== row.simulated) return reading;
+  return { ...reading, device_type_code: row.device_type_code, protocol_code: row.protocol_code, source_mode: row.source_mode,
+    enabled: row.enabled, eo_status_bound: row.eo_status_bound, eo_status_subscribed: row.eo_status_subscribed };
+});
 const groups = computed(() => Object.entries(tree.value.reduce((result, item) => {
-  (result[item.channel || '未分组'] ||= []).push(item); return result;
+  (result[catalogChannelText(item) || '未分组'] ||= []).push(item); return result;
 }, {})));
 const rate = value => overview.value.total ? `${((value || 0) / overview.value.total * 100).toFixed(1)}%` : '—';
 const metrics = computed(() => [
@@ -87,7 +98,6 @@ const eventEmptyText = computed(() => !selectedId.value ? '请选择设备查看
 const SEVERITY_LABELS = { HIGH: '高', MEDIUM: '中', LOW: '低', CRITICAL: '严重' };
 function metricLabel(item) { return item?.label || METRIC_LABELS[item?.code] || item?.code || '指标'; }
 function metricValue(value) { return value === 'ON' ? '开' : value === 'OFF' ? '关' : display(value); }
-function healthText(value) { return ({ GOOD: '良好', DEGRADED: '一般', BAD: '异常', UNKNOWN: '未知' })[value] || '未知'; }
 
 /* 页面靠实时推送更新（ZT-49）：设备资料、在线状态、上报或运维告警有变化时重读，不再每 10 秒、每 2 秒定时轮询；
    推送暂不可用时由实时服务每 15 秒补读一次。设备上线离线、健康状态和告警任何时候都照常更新；
@@ -225,7 +235,7 @@ useRealtimeRefresh(['device', 'device_state'], async () => {
         <div class="device-tree-list">
           <details v-for="[name,items] in groups" :key="name" open class="device-tree-group"><summary>{{ name }}<span>{{ items.length }}</span></summary>
             <details v-for="[type,members] in typeGroups(items)" :key="type" open class="device-type-group"><summary>{{ type }}<span>{{ members.length }}</span></summary>
-              <button v-for="item in members" :key="item.device_id" type="button" class="device-tree-item" :class="{active:item.device_id===selectedId}" @click="selectDevice(item)"><span class="device-tree-copy"><b>{{ item.name }}</b><small class="mono" :title="item.device_no">{{ formatDeviceNo(item.device_no) }}</small></span><el-tag class="device-tree-status" size="small" :type="statusType(item.connectivity)" effect="plain">{{ statusText(item.connectivity) }}</el-tag></button>
+              <button v-for="item in members" :key="item.device_id" type="button" class="device-tree-item" :class="{active:item.device_id===selectedId}" @click="selectDevice(item)"><span class="device-tree-copy"><b>{{ item.name }}</b><small class="mono" :title="item.device_no">{{ formatDeviceNo(item.device_no) }}</small></span><el-tag class="device-tree-status" size="small" :type="statusType(item.connectivity)" effect="plain">{{ catalogConnectionText(item) }}</el-tag></button>
             </details>
           </details><el-empty v-if="!loading&&!tree.length" description="没有匹配的设备" />
         </div>
@@ -237,7 +247,8 @@ useRealtimeRefresh(['device', 'device_state'], async () => {
           <template #header><div class="table-toolbar"><b>设备运行监控</b><span class="mono muted" :title="selected?.device_no">{{ selected ? formatDeviceNo(selected.device_no) : '未选择设备' }}</span></div></template>
           <el-empty v-if="!state" description="请选择设备查看状态" />
           <template v-else>
-            <div class="state-hero"><article><small>连接状态</small><strong>{{ statusText(state.connectivity) }}</strong></article><article><small>健康状态</small><strong>{{ healthText(state.health_code) }}</strong></article><article><small>最后心跳</small><strong class="mono">{{ formatTime(state.last_heartbeat_at) }}</strong></article></div>
+            <div class="state-hero"><article><small>连接状态</small><strong>{{ catalogConnectionText(selectedStatus) }}</strong></article><article><small>健康状态</small><strong>{{ catalogHealthText(selectedStatus) }}</strong></article><article><small>最后心跳</small><strong class="mono">{{ formatTime(state.last_heartbeat_at) }}</strong></article></div>
+            <p v-if="eoSubscriptionText(selectedStatus)" class="tree-note">{{ eoSubscriptionText(selectedStatus) }}</p>
             <el-alert v-if="state.connectivity==='OFFLINE'" title="设备当前离线；曲线继续按实际接收的有效报文展示，缺失数据不补零。" type="warning" :closable="false" />
             <p v-if="paused && state.connectivity!=='OFFLINE'" class="tree-note">读数已暂停：指标停在暂停时刻；连接、健康和心跳仍实时更新。</p>
             <template v-if="state.connectivity!=='OFFLINE' && visibleMetrics.length">

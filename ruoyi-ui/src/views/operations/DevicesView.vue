@@ -9,23 +9,21 @@ import DeviceCoordinatePicker from '@/components/DeviceCoordinatePicker.vue';
 import { useRoute } from 'vue-router';
 import { adsbReceiversApi, weatherSensorsApi } from '@/api/externalInterfaces.js';
 import DeviceCatalogPreview from './DeviceCatalogPreview.vue';
+import EoLocationEditor from './EoLocationEditor.vue';
+import EoStatusBinding from './EoStatusBinding.vue';
 import { deviceApi, integrationApi, mqttApi } from '@/api/devices.js';
 import { newIdempotencyKey } from '@/services/apiClient.js';
 import { useRealtimeRefresh } from '@/services/realtime.js';
 import { useAuthStore } from '@/stores/auth.js';
-import { isUnitAdministrator } from '@/utils/userType.js';
+import { isBackendUser, isUnitAdministrator } from '@/utils/userType.js';
 import { display, formatDeviceNo, statusText, statusType } from '@/utils/format.js';
 import { maintenanceTime as formatTime } from './maintenance/presentation.js';
-import { deviceCatalogParams } from '@/utils/deviceCatalog.js';
+import { COUNTER_PROTOCOL, EO_PROTOCOL, MQTT_PROTOCOL, RADAR_PROTOCOL, VIDEO_PROTOCOL, catalogChannelText, catalogConnectionText,
+  catalogHealthText, deviceCatalogParams, devicePositionMode, isLiveVideoOnly, positionModeText } from '@/utils/deviceCatalog.js';
 import { confirmDeletion } from '@/utils/deleteConfirmation.js';
-import { warmDeviceMapResources } from '@/services/deviceLocationMap.js';
+import { devicePosition, warmDeviceMapResources } from '@/services/deviceLocationMap.js';
 import { useFlightDistance } from './deviceFlightDistance.js';
 
-const MQTT_PROTOCOL = 'LINGYUN_MQTT_V8_6';
-const EO_PROTOCOL = 'EO_EDGE_MQTT_20250826';
-const VIDEO_PROTOCOL = 'EO_VIDEO_ONLY_V1';
-const RADAR_PROTOCOL = 'RADAR_TCP_V3_0_0';
-const COUNTER_PROTOCOL = 'COUNTERMEASURE_TCP_4CH_V2_0';
 const isMqttProtocol = code => [MQTT_PROTOCOL, EO_PROTOCOL].includes(code);
 const deviceTypes = [
   { code: 'radar', name: '雷达', protocols: [RADAR_PROTOCOL, MQTT_PROTOCOL] },
@@ -59,6 +57,9 @@ const detailError = ref('');
 const loading = ref(false);
 const detailLoading = ref(false);
 const deletingId = ref('');
+const canEditLiveVideo = computed(() => canOperate.value && !unitMode.value && isBackendUser(auth.user)
+  && isLiveVideoOnly(detail.value?.device) && detail.value.device.device_id === selectedId.value);
+const videoActionDisabled = computed(() => detailLoading.value || Boolean(detailError.value || deletingId.value));
 const error = ref('');
 let alive = true;
 let detailSequence = 0;
@@ -66,7 +67,6 @@ let listSequence = 0;
 let overviewSequence = 0;
 
 const rate = value => overview.value.total ? `${((value || 0) / overview.value.total * 100).toFixed(1)}%` : '—';
-const healthText = value => ({ GOOD: '良好', DEGRADED: '一般', BAD: '异常', UNKNOWN: '未知' })[value] || '未知';
 const metrics = computed(() => [
   { label: '设备总数', value: overview.value.total, icon: 'total', note: '当前筛选范围内设备' },
   { label: '在线设备', value: overview.value.online, tone: 'green', icon: 'online', note: `在线率 ${rate(overview.value.online)}` },
@@ -141,8 +141,21 @@ const scopes = ref([]);
 const isMqtt = computed(() => deviceForm.protocol_code === MQTT_PROTOCOL);
 const isEo = computed(() => deviceForm.protocol_code === EO_PROTOCOL);
 const isMqttTransport = computed(() => isMqtt.value || isEo.value);
-const isRadar = computed(() => deviceForm.protocol_code === 'RADAR_TCP_V3_0_0');
-const isCountermeasure = computed(() => deviceForm.protocol_code === 'COUNTERMEASURE_TCP_4CH_V2_0');
+const isRadar = computed(() => deviceForm.protocol_code === RADAR_PROTOCOL);
+const isCountermeasure = computed(() => deviceForm.protocol_code === COUNTER_PROTOCOL);
+const positionMode = computed(() => devicePositionMode({
+  position_mode: deviceDialog.current?.device?.position_mode,
+  device_type_code: deviceDialog.current?.device?.device_type_code ?? (selectedType.value === 'counter' ? 'countermeasure' : selectedType.value),
+  protocol_code: deviceForm.protocol_code
+}));
+const manualPosition = computed(() => positionMode.value === 'MANUAL');
+const readOnlyPosition = computed(() => devicePosition(deviceForm));
+const positionHint = computed(() => {
+  if (manualPosition.value) return '接入协议不提供设备自身位置，可填写已核实的 WGS-84 经纬度，或在地图上选点。';
+  if (positionMode.value === 'UNKNOWN') return '定位能力待确认，坐标只读。';
+  if (isRadar.value && !deviceForm.rtk_enabled) return 'RTK 采集未开启，坐标只读。';
+  return '收到有效的 WGS-84 设备位置后，地图自动更新。';
+});
 const flightDistance = useFlightDistance();
 watch(isCountermeasure, counter => { if (!counter) flightDistance.clear(); else if (!deviceDialog.editing) void flightDistance.load(null); });
 
@@ -246,6 +259,13 @@ function search() { table.page = 1; void loadList(false); }
 function reset() { Object.assign(filters, { keyword: '', type_code: '', channel: '', region: '', vendor: '', connectivity: '', enabled: 'true', sort: 'priority' }); search(); }
 function selectRow(row) { selectedId.value = row.device_id; loadDetail(row.device_id); }
 
+async function refreshVideoDevice(id) {
+  // 提交结果不明时，同样丢弃旧版本。即使台账列表加载失败，也要独立重读设备。
+  if (selectedId.value === id) await loadDetail('');
+  await loadList(true);
+  if (alive && selectedId.value === id && !detail.value && !detailLoading.value && !detailError.value) await loadDetail(id);
+}
+
 function resetDeviceForm() {
   Object.assign(deviceForm, { protocol_code: '', device_no: '', name: '', vendor: '', region_name: '', host: '', port: null,
     allowed_cidrs: '', recognition_code_ref: '', rtk_enabled: false, coordinate_transform_enabled: false,
@@ -258,6 +278,8 @@ function resetDeviceForm() {
 }
 
 function clearProtocolFields() {
+  clearDevicePosition();
+  coordinatePickerOpen.value = false;
   Object.assign(deviceForm, { host: '', port: null, allowed_cidrs: '', recognition_code_ref: '', rtk_enabled: false,
     coordinate_transform_enabled: false, device_address: 1, wire_encoding: 'AUTO', poll_interval_millis: 5000,
     broker_id: '', source_mode: 'live', provider_code: '', external_device_id: '', edge_id: '', simulated: false });
@@ -302,9 +324,13 @@ async function openDevice(row = null) {
       Object.assign(deviceForm, current, { scope_key: `${current.owner_org_id}/${current.district_id}` });
     } else if (row?.device_type_code === 'adsb_receiver') {
       selectedType.value = 'adsb_receiver';
+      // 旧版接收机详情未返回坐标系，只有台账与详情的同一对经纬度才能沿用声明。
+      const samePoint = row.longitude != null && row.latitude != null && current.longitude != null && current.latitude != null
+        && Number(row.longitude) === Number(current.longitude) && Number(row.latitude) === Number(current.latitude);
       Object.assign(deviceForm, current, { scope_key: `${current.owner_org_id}/${current.district_id}`,
         longitude: current.longitude == null ? null : Number(current.longitude), latitude: current.latitude == null ? null : Number(current.latitude),
-        coordinate_system: 'WGS-84', vendor: current.vendor || '', model: current.model || '', address: current.address || '',
+        coordinate_system: current.coordinate_system ?? (samePoint ? row.coordinate_system : null),
+        vendor: current.vendor || '', model: current.model || '', address: current.address || '',
         station_guid: current.station_guid || '', last_data_at: current.last_data_at ?? null });
       rememberElevation(current);
     } else if (current) {
@@ -374,7 +400,10 @@ async function saveDevice() {
   if (deviceDialog.optionsError || deviceDialog.optionsLoading) return;
   if (!await deviceFormRef.value.validate().catch(() => false) || deviceDialog.saving) return;
   let location, elevation = null;
-  try { location = isVideoOnly.value ? {} : locationValues(); if (!isWeather.value && !isVideoOnly.value) elevation = elevationChange(); }
+  try {
+    location = manualPosition.value && !isVideoOnly.value ? locationValues() : {};
+    if (!isWeather.value && !isVideoOnly.value) elevation = elevationChange();
+  }
   catch (e) { ElMessage.error(e.message); return; }
   const distanceProblem = isCountermeasure.value ? flightDistance.validate() : null;
   if (distanceProblem) { ElMessage.error(distanceProblem); return; }
@@ -391,11 +420,10 @@ async function saveDevice() {
       const sensor = deviceDialog.editing ? await weatherSensorsApi.update(deviceDialog.row.device_id, payload) : await weatherSensorsApi.create(payload);
       saved = { device: sensor };
     } else if (isAdsb.value) {
-      if (location.longitude == null) throw new Error('请填写航班接收机的安装经纬度');
       const [owner_org_id, district_id] = deviceForm.scope_key.split('/');
       const payload = { device_no: deviceForm.device_no.trim(), name: deviceForm.name.trim(), vendor: deviceForm.vendor?.trim() || null,
         model: deviceForm.model?.trim() || null, address: deviceForm.address?.trim() || null, owner_org_id, district_id,
-        longitude: location.longitude, latitude: location.latitude, receive_range_km: deviceForm.receive_range_km,
+        receive_range_km: deviceForm.receive_range_km,
         station_guid: deviceForm.station_guid?.trim() || null, version: deviceForm.version };
       const receiver = deviceDialog.editing ? await adsbReceiversApi.update(deviceDialog.row.device_id, payload) : await adsbReceiversApi.create(payload);
       saved = { device: receiver };
@@ -415,8 +443,7 @@ async function saveDevice() {
         device_no: deviceForm.device_no.trim(), name: deviceForm.name.trim(), device_type_code: current.device.device_type_code,
         device_type_name: current.device.device_type_name, channel: current.device.channel, vendor: deviceForm.vendor || null,
         model: deviceForm.model || null, owner_name: current.owner_name || null, region_name: deviceForm.region_name || null,
-        address: deviceForm.address || null, longitude: location.longitude, latitude: location.latitude,
-        coordinate_system: location.coordinate_system, altitude_m: current.altitude_m ?? null, altitude_datum: current.altitude_datum ?? null,
+        address: deviceForm.address || null, ...location, altitude_m: current.altitude_m ?? null, altitude_datum: current.altitude_datum ?? null,
         allowed_cidrs: deviceForm.allowed_cidrs.trim(), connection: tcpConnection(deviceForm, current),
         protocol_configuration: { login_role: 'DATA', recognition_code_ref: deviceForm.recognition_code_ref || null,
           rtk_enabled: deviceForm.rtk_enabled, coordinate_transform_enabled: deviceForm.coordinate_transform_enabled,
@@ -448,12 +475,27 @@ async function saveDevice() {
   finally { deviceDialog.saving = false; }
 }
 
+const isRealAdsb = row => row.device_type_code === 'adsb_receiver' && !row.simulated;
+function canToggleDevice(row) {
+  if (!canOperate.value || deletingId.value) return false;
+  if (row.enabled) return true;
+  return row.device_type_code !== 'weather_sensor' && !(unitMode.value && isRealAdsb(row));
+}
+
+function toggleConsequence(row) {
+  if (isRealAdsb(row)) {
+    return row.enabled
+      ? '停用后这台接收机的航班将不再用于地图显示和航班避让检查。'
+      : '启用前请核对接收机识别码，确认“最近收到数据”的时间持续更新。启用后航班将在地图显示，并参与航班避让检查。';
+  }
+  if (row.protocol_code === VIDEO_PROTOCOL) return row.enabled ? '停用后将拒绝读取该设备的视频。' : '启用后允许按现有绑定读取视频，实际可播放状态仍须检查。';
+  return row.enabled ? '停用后会断开协议连接，并拒绝新建调测任务。' : '启用后会按配置重新建立协议连接。';
+}
+
 async function toggleDevice(row) {
-  if (!canOperate.value) return;
+  if (!canToggleDevice(row)) return;
   try {
-    const consequence = row.protocol_code === VIDEO_PROTOCOL
-      ? (row.enabled ? '停用后将拒绝读取该设备的视频。' : '启用后允许按现有绑定读取视频，实际可播放状态仍须检查。')
-      : (row.enabled ? '停用后会断开协议连接，并拒绝新建调测任务。' : '启用后会按配置重新建立协议连接。');
+    const consequence = toggleConsequence(row);
     const { value } = await ElMessageBox.prompt(`${consequence}请输入操作原因：`, `${row.enabled ? '停用' : '启用'}设备 · ${formatDeviceNo(row.device_no)}`, { inputType: 'textarea', inputValidator: value => value?.trim().length >= 2 || '原因至少填写 2 个字符', confirmButtonText: '确认', cancelButtonText: '取消' });
     await deviceApi.setEnabled(row.device_id, { enabled: !row.enabled, version: row.version, reason: value.trim() });
     ElMessage.success(`设备已${row.enabled ? '停用' : '启用'}，审计记录已写入`); await loadList();
@@ -514,18 +556,27 @@ onBeforeUnmount(() => { mapWarmup.abort(); alive = false; detailSequence++; });
         <div class="table-scroll"><el-table v-loading="loading" :data="table.items" max-height="560" row-key="device_id" :row-class-name="({row}) => row.device_id===selectedId?'selected-row':''" @row-click="selectRow">
           <el-table-column label="设备编号" min-width="135" fixed><template #default="{row}"><span class="device-number" :title="row.device_no">{{ formatDeviceNo(row.device_no) }}</span></template></el-table-column>
           <el-table-column prop="name" label="设备名称" min-width="160" show-overflow-tooltip />
-          <el-table-column label="类型 / 通道" min-width="125"><template #default="{row}">{{ display(row.device_type_name) }}<span class="cell-secondary">{{ display(row.channel) }}</span></template></el-table-column>
+          <el-table-column label="类型 / 通道" min-width="125"><template #default="{row}">{{ display(row.device_type_name) }}<span class="cell-secondary">{{ display(catalogChannelText(row)) }}</span></template></el-table-column>
           <el-table-column label="产权单位 / 位置" min-width="170"><template #default="{row}">{{ display(row.owner_name) }}<span class="cell-secondary">{{ row.address || row.region_name || '未登记位置' }}</span></template></el-table-column>
           <el-table-column label="型号 / 供应商" min-width="145"><template #default="{row}">{{ display(row.model) }}<span class="cell-secondary">{{ display(row.vendor) }}</span></template></el-table-column>
-          <el-table-column label="状态 / 健康" width="105"><template #default="{row}"><el-tag :type="statusType(row.connectivity)" effect="plain">{{ statusText(row.connectivity) }}</el-tag><span class="cell-secondary">{{ healthText(row.health_code) }}</span></template></el-table-column>
+          <el-table-column label="状态 / 健康" width="105"><template #default="{row}"><el-tag :type="statusType(row.connectivity)" effect="plain">{{ catalogConnectionText(row) }}</el-tag><span class="cell-secondary">{{ catalogHealthText(row) }}</span></template></el-table-column>
           <el-table-column prop="last_heartbeat_at" label="最后心跳" min-width="165"><template #default="{row}"><span class="mono">{{ formatTime(row.last_heartbeat_at) }}</span></template></el-table-column>
           <el-table-column label="状态" width="76"><template #default="{row}"><el-tag :type="row.enabled?'success':'info'" effect="plain">{{ row.enabled?'启用':'停用' }}</el-tag></template></el-table-column>
-          <el-table-column label="操作" width="175" fixed="right"><template #default="{row}"><el-button link type="primary" :disabled="!canOperate || Boolean(deletingId) || (unitMode && ['weather_sensor','adsb_receiver'].includes(row.device_type_code))" @click.stop="openDevice(row)">编辑</el-button><el-button link :type="row.enabled?'danger':'success'" :disabled="!canOperate || Boolean(deletingId) || (row.device_type_code==='weather_sensor' && !row.enabled) || (row.device_type_code==='adsb_receiver' && !row.enabled && !row.simulated)" @click.stop="toggleDevice(row)">{{ row.enabled?'停用':'启用' }}</el-button><el-button link type="danger" :disabled="!canOperate || Boolean(deletingId)" :loading="deletingId === row.device_id" @click.stop="deleteDevice(row)">删除</el-button></template></el-table-column>
+          <el-table-column label="操作" width="175" fixed="right"><template #default="{row}"><el-button link type="primary" :disabled="!canOperate || Boolean(deletingId) || (unitMode && ['weather_sensor','adsb_receiver'].includes(row.device_type_code))" @click.stop="openDevice(row)">编辑</el-button><el-button link :type="row.enabled?'danger':'success'" :disabled="!canToggleDevice(row)" @click.stop="toggleDevice(row)">{{ row.enabled?'停用':'启用' }}</el-button><el-button link type="danger" :disabled="!canOperate || Boolean(deletingId)" :loading="deletingId === row.device_id" @click.stop="deleteDevice(row)">删除</el-button></template></el-table-column>
         </el-table></div>
         <div class="pagination-row"><span>共 {{ table.total }} 台</span><el-pagination v-model:current-page="table.page" v-model:page-size="table.size" :page-sizes="[10,20,50,100]" layout="sizes, prev, pager, next" :total="table.total" @current-change="loadList(false)" @size-change="table.page=1;loadList(false)" /></div>
       </el-card>
 
-      <DeviceCatalogPreview :detail="detail" :loading="detailLoading" :error="detailError" :observations-allowed="!unitMode || auth.hasPermission('monitoring.read')" @refresh="loadDetail(selectedId)" />
+      <DeviceCatalogPreview :detail="detail" :loading="detailLoading" :error="detailError" :observations-allowed="!unitMode || auth.hasPermission('monitoring.read')" @refresh="loadDetail(selectedId)">
+        <template #actions>
+          <EoStatusBinding v-if="canEditLiveVideo" :key="selectedId" :row="detail.device"
+            :disabled="videoActionDisabled" @refresh="refreshVideoDevice" />
+        </template>
+        <template #location-actions="{ device }">
+          <EoLocationEditor v-if="canEditLiveVideo && devicePositionMode(device) === 'MANUAL'" :key="selectedId" :row="device"
+            :disabled="videoActionDisabled" @refresh="refreshVideoDevice" />
+        </template>
+      </DeviceCatalogPreview>
     </div>
 
     <el-dialog v-model="deviceDialog.visible" :title="deviceDialog.editing ? `编辑设备 · ${formatDeviceNo(deviceForm.device_no)}` : '接入设备'" width="min(990px, 94vw)" class="device-access-dialog" destroy-on-close :close-on-click-modal="!deviceDialog.saving" :close-on-press-escape="!deviceDialog.saving" :show-close="!deviceDialog.saving">
@@ -548,17 +599,28 @@ onBeforeUnmount(() => { mapWarmup.abort(); alive = false; detailSequence++; });
               <el-form-item label="型号"><el-input v-model="deviceForm.model" maxlength="128" placeholder="请输入设备型号" /></el-form-item>
               <el-form-item label="所属单位 / 区域" prop="scope_key" :rules="[{required:true,message:'请选择所属单位及区域'}]"><el-select v-model="deviceForm.scope_key" :disabled="deviceDialog.editing && (isWeather || isAdsb || isMqttTransport || Boolean(deviceDialog.current?.device?.owner_org_id))" placeholder="请选择单位及区域"><el-option v-for="item in scopes" :key="`${item.org_id}/${item.district_id}`" :label="`${item.org_name} / ${item.district_name}`" :value="`${item.org_id}/${item.district_id}`" /></el-select></el-form-item>
               <el-form-item v-if="!isMqttTransport" label="安装位置"><el-input v-model="deviceForm.address" maxlength="256" placeholder="例如：园区东门楼顶" /></el-form-item>
+              <div v-if="isVideoOnly && deviceDialog.editing" class="wide access-field-note">{{ manualPosition ? '可在设备详情的“位置概览”中补录安装坐标。' : positionHint }}</div>
               <div v-if="!isWeather && !isVideoOnly" class="wide coordinate-section">
-                <div class="coordinate-section-heading"><div><b>地图位置</b><span>可选，仅接收 WGS-84 坐标；手工录入前请核实坐标系，地图选点自动使用 WGS-84</span></div><div><el-button size="small" @click="clearDevicePosition">清空坐标</el-button><el-button size="small" type="primary" plain @click="coordinatePickerOpen = !coordinatePickerOpen">{{ coordinatePickerOpen ? '收起地图' : '打开地图选点' }}</el-button></div></div>
-                <el-alert v-if="unsupportedCoordinateSystem" type="warning" :closable="false" show-icon :title="`已有坐标系：${deviceForm.coordinate_system || '未声明'}，无法按 WGS-84 保存`" description="请清空后录入已核实的 WGS-84 坐标，或重新地图选点；系统不会自动转换坐标。" />
+                <div class="coordinate-section-heading">
+                  <div>
+                    <b>地图位置 · {{ positionModeText(positionMode) }}</b>
+                    <span>{{ positionHint }}</span>
+                    <span v-if="!manualPosition && readOnlyPosition">WGS-84 · 经度 {{ readOnlyPosition[0] }}°，纬度 {{ readOnlyPosition[1] }}°</span>
+                    <span v-else-if="!manualPosition">暂无有效的 WGS-84 坐标</span>
+                  </div>
+                  <div v-if="manualPosition"><el-button size="small" @click="clearDevicePosition">清空坐标</el-button><el-button size="small" type="primary" plain @click="coordinatePickerOpen = !coordinatePickerOpen">{{ coordinatePickerOpen ? '收起地图' : '打开地图选点' }}</el-button></div>
+                </div>
+                <el-alert v-if="manualPosition && unsupportedCoordinateSystem" type="warning" :closable="false" show-icon :title="`已有坐标系：${deviceForm.coordinate_system || '未声明'}，无法按 WGS-84 保存`" description="请清空后录入已核实的 WGS-84 坐标，或重新地图选点；系统不会自动转换坐标。" />
                 <div class="coordinate-fields">
-                  <el-form-item label="安装经度"><el-input-number v-model="deviceForm.longitude" :min="-180" :max="180" :precision="7" :step="0.000001" controls-position="right" placeholder="例如：118.6592400" /></el-form-item>
-                  <el-form-item label="安装纬度"><el-input-number v-model="deviceForm.latitude" :min="-90" :max="90" :precision="7" :step="0.000001" controls-position="right" placeholder="例如：37.4300000" /></el-form-item>
+                  <template v-if="manualPosition">
+                    <el-form-item label="安装经度"><el-input-number v-model="deviceForm.longitude" :min="-180" :max="180" :precision="7" :step="0.000001" controls-position="right" placeholder="例如：118.6592400" /></el-form-item>
+                    <el-form-item label="安装纬度"><el-input-number v-model="deviceForm.latitude" :min="-90" :max="90" :precision="7" :step="0.000001" controls-position="right" placeholder="例如：37.4300000" /></el-form-item>
+                  </template>
                   <el-form-item label="地面海拔（米）"><el-input-number v-model="deviceForm.ground_elevation_m" :min="-500" :max="9000" :precision="1" :step="1" controls-position="right" placeholder="设备所在地面的海拔，例如：5" /></el-form-item>
                   <el-form-item label="架设高度（米）"><el-input-number v-model="deviceForm.mount_height_m" :min="0" :max="1000" :precision="1" :step="1" controls-position="right" placeholder="设备离地面多高，例如：25" /></el-form-item>
                 </div>
                 <div class="access-field-note">海拔高度：{{ deviceAltitudeText }}</div>
-                <DeviceCoordinatePicker v-if="coordinatePickerOpen" :longitude="unsupportedCoordinateSystem ? null : deviceForm.longitude" :latitude="unsupportedCoordinateSystem ? null : deviceForm.latitude" :disabled="deviceDialog.saving" @update:longitude="chooseDeviceLongitude" @update:latitude="chooseDeviceLatitude" />
+                <DeviceCoordinatePicker v-if="manualPosition && coordinatePickerOpen" :longitude="unsupportedCoordinateSystem ? null : deviceForm.longitude" :latitude="unsupportedCoordinateSystem ? null : deviceForm.latitude" :disabled="deviceDialog.saving" @update:longitude="chooseDeviceLongitude" @update:latitude="chooseDeviceLatitude" />
               </div>
               <div v-if="isCountermeasure && flightDistance.state.visible" class="wide adsb-receive-settings flight-distance-settings">
                 <b>附近航班安全距离</b>

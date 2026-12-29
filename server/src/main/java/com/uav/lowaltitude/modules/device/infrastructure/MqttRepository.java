@@ -161,11 +161,10 @@ public class MqttRepository {
     }
     public int updateDevice(Binding b, Registration p, long now) {
         int changed=jdbc.update("""
-                UPDATE ops_device SET name=?,vendor=?,model=?,longitude=COALESCE(?,longitude),
-                    latitude=COALESCE(?,latitude),coordinate_system=CASE WHEN CAST(? AS NUMERIC) IS NULL THEN coordinate_system ELSE 'WGS-84' END,
+                UPDATE ops_device SET name=?,vendor=?,model=?,
                     altitude_m=COALESCE(?,altitude_m),version=version+1,updated_at=?
                 WHERE device_id=? AND version=? AND deleted_at IS NULL
-                """, p.name(),p.vendor(),p.model(),p.longitude(),p.latitude(),p.longitude(),p.altitudeM(),
+                """, p.name(),p.vendor(),p.model(),p.altitudeM(),
                 now,b.opsDeviceId(),p.version());
         if(changed==1) jdbc.update("UPDATE device SET name=?,vendor=?,model=?,version=version+1,updated_at=? WHERE device_id=?",
                 p.name(),p.vendor(),p.model(),new Timestamp(now),b.deviceId());
@@ -244,12 +243,19 @@ public class MqttRepository {
                 UPDATE ops_device_state SET connectivity=?,work_state_code=?,observed_at=?,received_at=?,
                     last_heartbeat_at=?,unknown_reason=NULL,metrics_json=?,version=version+1 WHERE device_id=?
                 """,m.workState()==2?"ABNORMAL":"ONLINE",String.valueOf(m.workState()),m.ptTime(),received,received,m.json(),b.opsDeviceId());
-        if (m.longitude() != null && m.latitude() != null) {
-            jdbc.update("""
+        if (m.longitude() != null && m.latitude() != null && (m.longitude() != 0 || m.latitude() != 0)) {
+            boolean simulated = "replay".equals(b.sourceMode());
+            int positioned = jdbc.update("""
                     UPDATE ops_device SET longitude=?, latitude=?, coordinate_system='WGS-84',
                         altitude_m=COALESCE(?, altitude_m), version=version+1, updated_at=?
-                    WHERE device_id=? AND longitude IS NULL AND latitude IS NULL
-                    """, m.longitude(), m.latitude(), m.altitude(), received, b.opsDeviceId());
+                    WHERE device_id=? AND source_id=? AND source_mode=? AND simulated=? AND enabled=TRUE
+                      AND deleted_at IS NULL AND longitude IS NULL AND latitude IS NULL
+                    """, m.longitude(), m.latitude(), m.altitude(), received, b.opsDeviceId(),
+                    b.opsSourceId(), b.sourceMode(), simulated);
+            if (positioned == 1) jdbc.update("""
+                    INSERT INTO device_event_log(event_id,device_id,event_type,level_code,message,occurred_at,simulated)
+                    VALUES (?,?,'CATALOG_UPDATED','INFO','已按设备静态上报自动定位（WGS-84）',?,?)
+                    """, uuid(),b.opsDeviceId(),received,simulated);
         }
     }
     public void diagnostic(String broker,String device,String topic,String hash,long received,String outcome,String reason) {

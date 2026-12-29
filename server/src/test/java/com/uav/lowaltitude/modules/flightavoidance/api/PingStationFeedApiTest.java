@@ -54,6 +54,9 @@ class PingStationFeedApiTest {
                 .andExpect(jsonPath("$.data.station_guid").value(GUID)).andExpect(jsonPath("$.data.enabled").value(false))
                 .andExpect(jsonPath("$.data.last_data_at").doesNotExist());
 
+        // 先用状态上报接收机本身位置，再验证航班过滤及启用行为。
+        send(position(GUID, LON, LAT).toString());
+        waitUntil(() -> jdbc.queryForObject("SELECT longitude FROM ops_device WHERE device_id=?", Double.class, id) != null);
         // 真实的 UDP 报文：一架航班在接收机正北 5 公里、1500 米；时间戳按 ICD 的 ISO-8601。
         assertThat(listener.port()).isGreaterThan(0);
         long observed = System.currentTimeMillis() - 1000;
@@ -75,7 +78,7 @@ class PingStationFeedApiTest {
 
         // 启用后立刻按它检查：5 公里内的航班 → 禁止反制。
         mvc.perform(patch("/api/v1/devices/{id}/enabled", id).header("Authorization", token).contentType(MediaType.APPLICATION_JSON)
-                .content("{\"version\":0,\"enabled\":true,\"reason\":\"数据已正常\"}")).andExpect(status().isOk());
+                .content("{\"version\":1,\"enabled\":true,\"reason\":\"数据已正常\"}")).andExpect(status().isOk());
         mvc.perform(get("/api/v1/flight-avoidance/traffic").header("Authorization", token)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.receivers[0].online").value(true))
                 .andExpect(jsonPath("$.data.aircraft[0].callsign").value("CES2471"));
@@ -135,6 +138,82 @@ class PingStationFeedApiTest {
         cleanup(id);
     }
 
+    @Test
+    void stationPositionIsAutomaticOnlyAndMetadataEditsPreserveIt() throws Exception {
+        String token = login();
+        ObjectNode input = receiverInput(token, GUID);
+        input.put("longitude", LON).put("latitude", LAT).put("coordinate_system", "WGS-84");
+        mvc.perform(post("/api/v1/adsb-receivers").header("Authorization", token)
+                .contentType(MediaType.APPLICATION_JSON).content(input.toString())).andExpect(status().isBadRequest());
+        String id = createReceiver(token, GUID);
+        try {
+            input.put("device_no", jdbc.queryForObject("SELECT device_no FROM ops_device WHERE device_id=?", String.class, id));
+            input.put("version", 0);
+            mvc.perform(put("/api/v1/adsb-receivers/{id}", id).header("Authorization", token)
+                    .contentType(MediaType.APPLICATION_JSON).content(input.toString())).andExpect(status().isBadRequest());
+            assertThat(jdbc.queryForObject("SELECT longitude FROM ops_device WHERE device_id=?", Double.class, id)).isNull();
+            listener.handle(position(GUID, LON, LAT).toString(), "test");
+            listener.flush();
+            waitUntil(() -> jdbc.queryForObject("SELECT longitude FROM ops_device WHERE device_id=?", Double.class, id) != null);
+            listener.handle(position(GUID, LON + 1, LAT - 1).toString(), "test");
+            listener.flush();
+            input.remove(java.util.List.of("longitude", "latitude", "coordinate_system"));
+            input.put("name", "修改资料保留站址").put("version", 1);
+            mvc.perform(put("/api/v1/adsb-receivers/{id}", id).header("Authorization", token)
+                    .contentType(MediaType.APPLICATION_JSON).content(input.toString())).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.longitude").value(LON)).andExpect(jsonPath("$.data.latitude").value(LAT))
+                    .andExpect(jsonPath("$.data.coordinate_system").value("WGS-84"))
+                    .andExpect(jsonPath("$.data.version").value(2));
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM device_event_log WHERE device_id=? AND message LIKE ?",
+                    Integer.class, id, "接收机自动上报%")).isOne();
+        } finally {
+            cleanup(id);
+        }
+    }
+
+    @Test
+    void aircraftAndInvalidStationDataKeepFlowingWithoutPopulatingStationLocation() throws Exception {
+        String token = login(), id = createReceiver(token, GUID);
+        try {
+            ObjectNode status = position(GUID, LON, LAT);
+            ((ObjectNode) status.get("status")).remove("coordinate_system");
+            listener.handle(status.toString(), "test");
+            listener.handle(traffic(GUID, "780C03", "CES2471", LAT + 1, LON, 1300000, System.currentTimeMillis()), "test");
+            listener.flush();
+            waitUntil(() -> jdbc.queryForObject("SELECT COUNT(*) FROM adsb_aircraft WHERE receiver_id=?", Integer.class, id) == 1);
+            assertThat(jdbc.queryForObject("SELECT last_data_at FROM adsb_receiver WHERE device_id=?", Long.class, id)).isNotNull();
+            assertThat(jdbc.queryForObject("SELECT longitude FROM ops_device WHERE device_id=?", Double.class, id)).isNull();
+            assertThat(jdbc.queryForObject("SELECT latitude FROM ops_device WHERE device_id=?", Double.class, id)).isNull();
+            assertThat(jdbc.queryForObject("SELECT version FROM ops_device WHERE device_id=?", Long.class, id)).isZero();
+        } finally {
+            cleanup(id);
+        }
+    }
+
+    @Test
+    void stationStatusAndAircraftInOneBatchFillOnlyTheMatchingStation() throws Exception {
+        String token = login(), id = createReceiver(token, GUID), other = createReceiver(token, null);
+        try {
+            listener.handle(traffic(GUID, "780C04", "CES2472", LAT + 1, LON, 1200000, System.currentTimeMillis()), "test");
+            listener.handle(position(GUID, LON, LAT).toString(), "test");
+            listener.flush();
+            waitUntil(() -> jdbc.queryForObject("SELECT longitude FROM ops_device WHERE device_id=?", Double.class, id) != null);
+            assertThat(jdbc.queryForObject("SELECT latitude FROM ops_device WHERE device_id=?", Double.class, id)).isEqualTo(LAT);
+            assertThat(jdbc.queryForObject("SELECT longitude FROM ops_device WHERE device_id=?", Double.class, other)).isNull();
+            waitUntil(() -> jdbc.queryForObject("SELECT COUNT(*) FROM adsb_aircraft WHERE receiver_id=?", Integer.class, id) == 1);
+        } finally {
+            cleanup(id, other);
+        }
+    }
+
+    private ObjectNode position(String guid, double lon, double lat) {
+        ObjectNode root = mapper.createObjectNode();
+        root.putObject("status").put("pingStationGuid", guid).put("pingStationLonDD", lon)
+                .put("pingStationLatDD", lat).put("gpsStatus", 3).put("receiverStatus", 0)
+                .put("timeStamp", java.time.Instant.now().toString()).put("coordinate_system", "WGS84");
+        return root;
+    }
+
     private String traffic(String guid, String icao, String callsign, double lat, double lon, long altitudeMm, long observedAt) {
         return "{\"aircraft\":[{\"icaoAddress\":\"" + icao + "\",\"trafficSource\":0,\"latDD\":" + lat + ",\"lonDD\":" + lon
                 + ",\"altitudeMM\":" + altitudeMm + ",\"headingDE2\":26330,\"horVelocityCMS\":21143,\"verVelocityCMS\":0,\"squawk\":1305,"
@@ -160,7 +239,7 @@ class PingStationFeedApiTest {
         ObjectNode input = mapper.createObjectNode();
         input.put("device_no", "ADSB-" + UUID.randomUUID().toString().substring(0, 8)).put("name", "东营航班接收机")
                 .put("vendor", "uAvionix").put("model", "pingStation3").put("owner_org_id", scopes.path("org_id").asText())
-                .put("district_id", scopes.path("district_id").asText()).put("longitude", LON).put("latitude", LAT)
+                .put("district_id", scopes.path("district_id").asText())
                 .put("receive_range_km", 350);
         if (guid != null) input.put("station_guid", guid);
         return input;

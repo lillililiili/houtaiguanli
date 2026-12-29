@@ -9,6 +9,32 @@ import static org.mockito.ArgumentMatchers.*;
 class EoSituationServiceTest {
     private final ObjectMapper json=new ObjectMapper();
     @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"-180,180","-90,270","-0.5,359.5","0,0","180,180","359.5,359.5"})
+    void signedAndUnsignedAzimuthsShareOneDisplayRange(double input,double expected) {
+        var camera=json.createObjectNode().put("platformObservedAt",1000).put("angleReference","TRUE_NORTH")
+                .put("angleUnit","DEG").put("calibrated",true).put("panOrientAngle",input)
+                .put("tiltOrientAngle",-20).put("hfov",12).put("vfov",8);
+        var view=EoSituationService.validate(camera,1500,1000);
+        assertThat(view.reason()).isNull();
+        assertThat(view.azimuth()).isEqualTo(expected);
+        assertThat(camera.path("panOrientAngle").doubleValue()).isEqualTo(input);
+    }
+
+    @Test void signedAnglesCannotBypassCalibrationOrRangeChecks() {
+        var camera=json.createObjectNode().put("platformObservedAt",1000).put("panOrientAngle",-90)
+                .put("tiltOrientAngle",0).put("hfov",12).put("vfov",8);
+        assertThat(EoSituationService.validate(camera,1500,1000).reason()).isEqualTo("CAMERA_REFERENCE_UNKNOWN");
+        camera.put("angleReference","TRUE_NORTH").put("angleUnit","DEG").put("calibrated",false);
+        assertThat(EoSituationService.validate(camera,1500,1000).azimuth()).isNull();
+        camera.put("calibrated",true);
+        assertThat(EoSituationService.validate(camera,2001,1000).azimuth()).isNull();
+        for(double invalid:new double[]{-180.01,360,720}){
+            camera.put("panOrientAngle",invalid);
+            assertThat(EoSituationService.validate(camera,1500,1000).reason()).isEqualTo("CAMERA_ANGLES_INVALID");
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"1001,READY","1002,UNKNOWN","0,UNKNOWN"})
     void validationTimeFollowsEvidenceReadWithoutRelaxingFutureOrExpiry(long observed,String expected) {
         var devices=mock(DeviceService.class);

@@ -328,6 +328,7 @@ class MqttIngressTest {
     @Test void staticLocationFillsEmptyLedgerThenLeavesExistingCoordinates() {
         Binding b = register("tdoa");
         receive(b, heartbeat("tdoa", 1, 2000L), false, 1, false, false);
+        receive(b, heartbeat("tdoa", 1, 2100L, 0.0, 0.0, null), false, 5, false, false);
         assertThat(jdbc.queryForObject("SELECT longitude FROM ops_device WHERE device_id=?", Double.class, b.opsDeviceId())).isNull();
         receive(b, heartbeat("tdoa", 1, 3000L, 118.62, 37.42, 12.5), false, 2, false, false);
         assertThat(jdbc.queryForObject("SELECT longitude FROM ops_device WHERE device_id=?", java.math.BigDecimal.class, b.opsDeviceId()))
@@ -339,6 +340,8 @@ class MqttIngressTest {
         assertThat(jdbc.queryForObject("SELECT coordinate_system FROM ops_device WHERE device_id=?", String.class, b.opsDeviceId()))
                 .isEqualTo("WGS-84");
         receive(b, heartbeat("tdoa", 1, 4000L, 119.0, 38.0, 99.0), false, 3, false, false);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM device_event_log WHERE device_id=? AND event_type='CATALOG_UPDATED'",
+                Long.class, b.opsDeviceId())).isOne();
         assertThat(jdbc.queryForObject("SELECT longitude FROM ops_device WHERE device_id=?", java.math.BigDecimal.class, b.opsDeviceId()))
                 .isEqualByComparingTo("118.62");
         receive(b, heartbeat("tdoa", 1, 5000L, 118.1, null, null), false, 4, false, false);

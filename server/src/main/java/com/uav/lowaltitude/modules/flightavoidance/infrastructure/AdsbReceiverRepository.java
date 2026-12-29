@@ -40,7 +40,7 @@ public class AdsbReceiverRepository {
     private static final org.springframework.jdbc.core.RowMapper<ReceiverProfile> PROFILE = (r, n) -> new ReceiverProfile(
             r.getString("device_id"), r.getString("device_no"), r.getString("name"), r.getString("vendor"), r.getString("model"),
             r.getString("address"), r.getString("owner_org_id"), r.getString("district_id"), r.getBigDecimal("longitude"),
-            r.getBigDecimal("latitude"), r.getInt("receive_range_km"), r.getString("station_guid"),
+            r.getBigDecimal("latitude"), r.getString("coordinate_system"), r.getInt("receive_range_km"), r.getString("station_guid"),
             (Long) r.getObject("last_data_at", Long.class), r.getBoolean("enabled"), r.getBoolean("simulated"), r.getLong("version"));
 
     /** 同编号（含已删除）的设备行，模拟器重复登记时据此续用。 */
@@ -68,24 +68,43 @@ public class AdsbReceiverRepository {
                     channel,vendor,model,address,owner_name,region_name,longitude,latitude,coordinate_system,enabled,source_mode,
                     simulated,version,created_at,updated_at)
                 VALUES (?,?,?,?,?,'adsb_receiver',?,?,?,?,?,(SELECT name FROM app_org WHERE org_id=?),
-                    (SELECT name FROM app_district WHERE district_id=?),?,?,'WGS-84',?,?,?,0,?,?)
+                    (SELECT name FROM app_district WHERE district_id=?),?,?,?,?,?,?,0,?,?)
                 """, id, id, deviceNo, deviceNo, name, TYPE_NAME, simulated ? "设备模拟器" : "待接入", vendor, model, address,
-                org, district, longitude, latitude, simulated, simulated ? "replay" : "live", simulated, now, now);
+                org, district, longitude, latitude, longitude == null ? null : "WGS-84",
+                simulated, simulated ? "replay" : "live", simulated, now, now);
         jdbc.update("INSERT INTO device_business_scope(ops_device_id,owner_org_id,district_id,created_at,updated_at) VALUES(?,?,?,?,?)",
                 id, org, district, new Timestamp(now), new Timestamp(now));
         jdbc.update("INSERT INTO adsb_receiver(device_id,receive_range_km,station_guid) VALUES(?,?,?)", id, rangeKm, stationGuid);
     }
 
-    /** 只改资料、位置、接收范围和识别码；编号与归属不在这里改。 */
-    public int update(String id, String name, String vendor, String model, String address, BigDecimal longitude,
-            BigDecimal latitude, int rangeKm, String stationGuid, long version, long now) {
+    /** 资料编辑不写站址，避免改名时清空设备已上报的位置或擅自重标坐标系。 */
+    public int update(String id, String name, String vendor, String model, String address,
+            int rangeKm, String stationGuid, long version, long now) {
         int changed = jdbc.update("""
-                UPDATE ops_device SET name=?,vendor=?,model=?,address=?,longitude=?,latitude=?,coordinate_system='WGS-84',
+                UPDATE ops_device SET name=?,vendor=?,model=?,address=?,
                     version=version+1,updated_at=?
                 WHERE device_id=? AND device_type_code='adsb_receiver' AND version=? AND deleted_at IS NULL
-                """, name, vendor, model, address, longitude, latitude, now, id, version);
+                """, name, vendor, model, address, now, id, version);
         if (changed == 1) jdbc.update("UPDATE adsb_receiver SET receive_range_km=?,station_guid=? WHERE device_id=?", rangeKm, stationGuid, id);
         return changed;
+    }
+
+    /** 允许首次收数时尚未启用，须为同一台真实接收机且台账位置仍为空。 */
+    public boolean fillStationPosition(ReceiverProfile receiver, BigDecimal longitude, BigDecimal latitude, long now) {
+        return jdbc.update("""
+                UPDATE ops_device SET longitude=?,latitude=?,coordinate_system='WGS-84',version=version+1,updated_at=?
+                WHERE device_id=? AND version=? AND deleted_at IS NULL AND device_type_code='adsb_receiver'
+                  AND source_id=device_id AND source_mode='live' AND simulated=FALSE
+                  AND longitude IS NULL AND latitude IS NULL
+                  AND EXISTS (SELECT 1 FROM adsb_receiver a WHERE a.device_id=ops_device.device_id AND a.station_guid=?)
+                  AND EXISTS (SELECT 1 FROM ops_integration_source src WHERE src.source_id=ops_device.source_id
+                      AND src.source_mode='live' AND src.simulated=FALSE AND src.protocol_code='ADSB_PENDING')
+                  AND EXISTS (SELECT 1 FROM device_business_scope s JOIN app_org o ON s.owner_org_id=o.org_id
+                      JOIN app_district r ON s.district_id=r.district_id
+                      WHERE s.ops_device_id=ops_device.device_id AND s.owner_org_id=? AND s.district_id=?
+                        AND o.enabled=TRUE AND o.deleted_at IS NULL AND r.enabled=TRUE)
+                """, longitude, latitude, now, receiver.deviceId(), receiver.version(), receiver.stationGuid(),
+                receiver.ownerOrgId(), receiver.districtId()) == 1;
     }
 
     /** 模拟结束：模拟接收机停用，之后的反制不再按它检查。 */

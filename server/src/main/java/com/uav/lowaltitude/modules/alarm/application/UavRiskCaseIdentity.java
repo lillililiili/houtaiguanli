@@ -58,13 +58,16 @@ public class UavRiskCaseIdentity {
             + " AND vt.departure_evaluated_at<=:prediction_now AND vt.departure_observed_at>=" + CASE_LATEST_ENTRY
             + " AND (vt.risk_scope=c.risk_case_id OR (vt.risk_scope='' AND (SELECT COUNT(*) FROM uav_risk_case_member vcm JOIN uav_risk_case vcc USING(risk_case_id) WHERE vcm.event_id=vt.event_id AND vcc.superseded_by IS NULL)=1 AND EXISTS(SELECT 1 FROM uav_risk_channel vc WHERE vc.risk_case_id=c.risk_case_id"
             + " AND vc.event_id=vt.event_id AND vc.task_scope=vt.risk_scope))))";
-    public static final String STAGE="CASE WHEN "+VERIFICATION+"='FALSE_POSITIVE' THEN 'ENDED'"
+    public static final String STAGE=stageSql("ENDED");
+    private static String stageSql(String completionStage) {
+        return "CASE WHEN "+VERIFICATION+"='FALSE_POSITIVE' THEN 'ENDED'"
             + " WHEN p.status='CLEARED' THEN 'CLEARED'"
-            + " WHEN "+CASE_DEPARTED+" THEN 'CLEARED' WHEN "+CASE_COMPLETED+" THEN 'ENDED'"
+            + " WHEN "+CASE_DEPARTED+" THEN 'CLEARED' WHEN "+CASE_COMPLETED+" THEN '"+completionStage+"'"
             + " WHEN c.airspace_id IS NOT NULL AND "+UavMeasuredRiskSql.TOKEN+" THEN 'ENTERED'"
             + " WHEN p.status='ACTIVE' AND p.current_evidence_valid=TRUE AND p.valid_until>:prediction_now THEN 'PREDICTED'"
             + " WHEN p.episode_id IS NOT NULL THEN 'UNKNOWN'"
             + " WHEN c.airspace_id IS NOT NULL THEN 'UNKNOWN' ELSE 'OBSERVED' END";
+    }
     public static final String JOINS=" LEFT JOIN uav_risk_case c ON c.superseded_by IS NULL AND "+ACTION_EVENT+"=e.event_id LEFT JOIN prediction_episode p ON p.episode_id=c.episode_id LEFT JOIN uav_event root_event ON root_event.event_id=c.root_event_id";
 
     public String selectedCase(){if(BACKGROUND_CASE.get()!=null)return BACKGROUND_CASE.get();var attrs=RequestContextHolder.getRequestAttributes();if(!(attrs instanceof ServletRequestAttributes r))return null;Object id=r.getRequest().getAttribute(REQUEST_CASE);if(id==null)id=r.getRequest().getParameter("risk_case_id");return id==null?null:id.toString();}
@@ -132,7 +135,8 @@ public class UavRiskCaseIdentity {
         long now=UavMeasuredRiskSql.addTimes(parameters,jdbc,clock,measuredQaAllowed,measuredSimulationAllowed);
         parameters.put("prediction_now",now);
         String stoppedAt="(SELECT done.completed_at FROM device_command done WHERE done.command_id=da.execution_command_id"
-                +" AND done.device_id=da.device_id AND done.source_mode=da.source_mode)";
+                +" AND done.device_id=da.device_id AND (done.authorization_id IS NULL OR done.authorization_id=da.authorization_id)"
+                +" AND "+situationStopSource("done")+")";
         String completion="("+CASE_AUTHORIZATION.replace("SELECT 1 FROM disposal_authorization da", "SELECT MAX("+stoppedAt+") FROM disposal_authorization da")
                 +" AND da.target_id=c.target_id AND EXISTS(SELECT 1 FROM uav_risk_case_member subject_member"
                 +" WHERE subject_member.risk_case_id=c.risk_case_id AND subject_member.event_id=da.subject_id)"
@@ -144,15 +148,17 @@ public class UavRiskCaseIdentity {
                 +" AND (newer.requested_at>da.requested_at OR (newer.requested_at=da.requested_at AND newer.authorization_id>da.authorization_id))))";
         String unsettled="EXISTS("+CASE_AUTHORIZATION+" AND EXISTS(SELECT 1 FROM disposal_emergency_stop_device sd"
                 +" LEFT JOIN device_command sc ON sc.command_id=sd.command_id"
-                +" WHERE sd.authorization_id=da.authorization_id AND sd.source_mode=c.source_mode AND sd.stop_status<>'NOT_REQUIRED'"
+                +" WHERE sd.authorization_id=da.authorization_id AND sd.stop_status<>'NOT_REQUIRED'"
                 +" AND (sc.command_id IS NULL OR sc.status<>'SUCCEEDED' OR sc.device_id<>sd.device_id OR sc.source_mode<>sd.source_mode"
+                +" OR sd.device_id<>da.device_id OR (sc.authorization_id IS NOT NULL AND sc.authorization_id<>sd.authorization_id)"
+                +" OR sc.simulated<>sd.simulated OR NOT "+situationStopSource("sd")
                 +" OR sc.completed_at IS NULL OR sc.completed_at>:prediction_now)))";
         String scope="(t.object_type_code='UAV' AND c.owner_org_id=t.owner_org_id AND c.district_id=t.district_id AND c.source_mode=t.source_mode"
                 +" AND root_event.owner_org_id=c.owner_org_id AND root_event.district_id=c.district_id"
                 +" AND root_alarm.target_id=c.target_id AND root_alarm.owner_org_id=c.owner_org_id"
                 +" AND root_alarm.district_id=c.district_id AND root_alarm.source_mode=c.source_mode)";
         String sql="SELECT c.target_id,c.risk_case_id,c.created_at,c.source_mode,"+scope+" AS scope_matches,"
-                +STAGE+" AS stage,("+CASE_DEVICE_WORK_REMAINS+" OR "+unsettled+") AS work_remains,"+completion+" AS completed_at"
+                +stageSql("COMPLETED")+" AS stage,("+CASE_DEVICE_WORK_REMAINS+" OR "+unsettled+") AS work_remains,"+completion+" AS completed_at"
                 +" FROM uav_risk_case c JOIN target t ON t.target_id=c.target_id"
                 +" LEFT JOIN prediction_episode p ON p.episode_id=c.episode_id"
                 +" LEFT JOIN uav_event root_event ON root_event.event_id=c.root_event_id"
@@ -165,7 +171,7 @@ public class UavRiskCaseIdentity {
         for(var entry:byTarget.entrySet()){
             var cases=entry.getValue();
             if(cases.stream().anyMatch(row->!Boolean.TRUE.equals(row.get("scope_matches"))
-                    ||Boolean.TRUE.equals(row.get("work_remains"))||!Set.of("CLEARED","ENDED").contains(row.get("stage"))
+                    ||Boolean.TRUE.equals(row.get("work_remains"))||!situationEnded(row)
                     ||("replay".equals(row.get("source_mode"))&&(!measuredQaAllowed||!measuredSimulationAllowed))))continue;
             long finished=cases.stream().map(row->row.get("completed_at")).filter(Number.class::isInstance)
                     .map(Number.class::cast).mapToLong(Number::longValue).max().orElse(Long.MIN_VALUE);
@@ -174,6 +180,32 @@ public class UavRiskCaseIdentity {
         }
         return Set.copyOf(completed);
     }
+
+    // A different area's completed_at cannot validate this area's completion label.
+    private static boolean situationEnded(Map<String,Object> row) {
+        return switch ((String)row.get("stage")) {
+            case "ENDED","CLEARED" -> true;
+            case "COMPLETED" -> row.get("completed_at") instanceof Number;
+            default -> false;
+        };
+    }
+
+    // Map projection only. QA replay risks can use a simulated device on the live transport.
+    // Match the frozen command/stop source, never the device's current registration.
+    private static String situationStopSource(String alias) {
+        return "(("+alias+".source_mode=da.source_mode AND (da.source_mode='mock'"
+                +" OR (da.source_mode='replay' AND "+alias+".simulated=TRUE)"
+                +" OR (da.source_mode='live' AND "+alias+".simulated=FALSE)))"
+                +" OR (:measured_qa_allowed=TRUE AND :measured_simulation_allowed=TRUE"
+                +" AND da.risk_case_id IS NOT NULL AND da.risk_case_id=c.risk_case_id"
+                +" AND "+alias+".source_mode='live' AND "+alias+".simulated=TRUE"
+                +" AND (da.source_mode='replay' OR (da.source_mode='live' AND EXISTS("
+                +"SELECT 1 FROM disposal_device_run run_start JOIN device_command start_cmd ON start_cmd.command_id=run_start.on_command_id"
+                +" WHERE run_start.authorization_id=da.authorization_id AND run_start.device_id=da.device_id"
+                +" AND start_cmd.authorization_id=da.authorization_id AND start_cmd.device_id=da.device_id"
+                +" AND start_cmd.source_mode='live' AND start_cmd.simulated=TRUE)))))";
+    }
+
     private List<Map<String,Object>> detailRows(Collection<String> ids){
         for(int attempt=0;;attempt++) {
         var parameters=new HashMap<String,Object>();parameters.put("case_ids",ids);

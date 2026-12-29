@@ -220,6 +220,10 @@ public class TargetVideoService {
     private String noTaskReason(String orgId, String districtId) {
         DeviceRepository.EoAvailability eo = devices.eoAvailability(orgId, districtId);
         if (eo.total() == 0) return "当前目标没有光电跟踪任务：目标所在区域没有光电设备，暂无画面。";
+        if (eo.videoOnly() == eo.total())
+            return "目标所在区域的光电仅支持查看视频或只读状态，未接入目标跟踪。";
+        if (eo.online() == 0 && eo.videoOnly() > 0)
+            return "当前没有可用的光电跟踪任务，仅接视频或只读状态的设备不能跟踪目标。";
         if (eo.online() == 0)
             return "当前目标没有光电跟踪任务：目标所在区域的光电设备都不在线（共 " + eo.total() + " 台，停用、离线、异常或状态未知），暂无画面。";
         return "当前目标没有光电跟踪任务，暂无可查看画面。";
